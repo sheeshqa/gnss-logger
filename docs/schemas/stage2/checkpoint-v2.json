@@ -242,6 +242,73 @@
             },
             "anchors": {
               "const": 2
+            },
+            "version": {
+              "const": "receiver-time/v2"
+            },
+            "receiver_continuity": {
+              "type": "object",
+              "properties": {
+                "basis": {
+                  "const": "RAWX_GNSS"
+                },
+                "expected_hz_affects_continuity": {
+                  "const": false
+                },
+                "arrival_lag_affects_continuity": {
+                  "const": false
+                },
+                "bootstrap_gap_limit_s": {
+                  "const": 60
+                },
+                "observed_gap_multiplier": {
+                  "const": 3
+                },
+                "minimum_gap_limit_s": {
+                  "const": 5
+                },
+                "sample_window": {
+                  "const": 31
+                },
+                "minimum_samples": {
+                  "const": 3
+                },
+                "gap_limit_basis": {
+                  "const": "prior_observed_cadence"
+                }
+              },
+              "required": [
+                "basis",
+                "expected_hz_affects_continuity",
+                "arrival_lag_affects_continuity",
+                "bootstrap_gap_limit_s",
+                "observed_gap_multiplier",
+                "minimum_gap_limit_s",
+                "sample_window",
+                "minimum_samples",
+                "gap_limit_basis"
+              ],
+              "additionalProperties": false
+            },
+            "delivery": {
+              "type": "object",
+              "properties": {
+                "stale_threshold_s": {
+                  "const": 5
+                },
+                "stale_threshold_basis": {
+                  "const": "fixed_since_last_rawx"
+                },
+                "stale_action": {
+                  "const": "hold_until_confirmed_rawx_or_undated"
+                }
+              },
+              "required": [
+                "stale_threshold_s",
+                "stale_threshold_basis",
+                "stale_action"
+              ],
+              "additionalProperties": false
             }
           },
           "required": [

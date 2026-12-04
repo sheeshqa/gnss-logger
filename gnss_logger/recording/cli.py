@@ -6,7 +6,7 @@ from pathlib import Path
 from . import CONTRACT_VERSION
 from .contracts import DeviceBinding, RecordSettings
 
-COMMANDS = ("record", "status", "verify", "recover")
+COMMANDS = ("record", "status", "verify", "recover", "auto-resume")
 UNAVAILABLE = 4
 
 
@@ -22,9 +22,15 @@ def usb_id(text):
 
 
 def add_commands(sub, positive):
+    resume = sub.add_parser('auto-resume', help='Explicitly resume bounded durable Auto work; no receiver access')
+    resume.add_argument('--attempt', type=Path, required=True, help='Exact completed run/attempt directory')
+    resume.add_argument('--config', type=Path, help='Conversion TOML, never modified')
+    resume.add_argument('--limit', type=int, default=32, help='Maximum admissions in this call, 1..32')
+    resume.add_argument('--json', type=Path, help='Optional new report file; never overwritten')
     description = "Stage 2.1 contracts only. NOT IMPLEMENTED: no hardware access or file operations."
     record = sub.add_parser("record", help="Read-only primary recording with optional UTC daily projection", description="Stage 2.3: primary journal; opt-in daily rotation; no reconnect/recovery")
     record.add_argument("--output", type=Path, required=True)
+    record.add_argument('--user-root', type=Path, help='Opt-in named session storage; --output remains internal metadata')
     record.add_argument('--daily-root', type=Path, help='Opt-in UTC daily/undated projection; primary stays in --output')
     record.add_argument('--convert-config', type=Path,
                         help='Convert verified closed daily segments in the background using this TOML')
@@ -56,11 +62,29 @@ def add_commands(sub, positive):
 
 def preview(args, parser):
     """Run record; status/verify/recover remain explicitly unavailable and I/O-free."""
+    if args.command == 'auto-resume':
+        from ..application.auto_resume import resume_auto
+        from ..session import write_new_json
+        try:
+            report = resume_auto(args.attempt, config=args.config, limit=args.limit)
+            states = report['conversion'].get('ledger_counts', {})
+            statuses = report['conversion'].get('statuses', {})
+            failed = any(count for status, count in statuses.items()
+                         if status not in ('SUCCESS', 'SUCCESS_WITH_WARNINGS', 'SKIPPED', 'ALREADY_CONVERTED'))
+            code = 1 if failed else (3 if any(states.get(key, 0) for key in ('deferred', 'disabled', 'accepted', 'processing')) else 0)
+            report['exit_code'] = code
+            if args.json is not None:
+                write_new_json(args.json, report)
+        except (OSError, ValueError, KeyError, RuntimeError) as error:
+            report, code = dict(status='FAILED', exit_code=1, errors=[str(error)]), 1
+        print(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2))
+        return code
     if args.command == "record":
         try:
             settings = RecordSettings(args.output, args.port,
                 DeviceBinding(args.model, args.vid, args.pid, args.usb_serial, args.usb_location),
-                args.seconds, args.baud, args.expected_hz, args.station, args.retention_policy, args.daily_root)
+                args.seconds, args.baud, args.expected_hz, args.station, args.retention_policy, args.daily_root,
+                getattr(args, 'user_root', None))
         except ValueError as error:
             parser.error(str(error))
         if args.queue_bytes<=0:

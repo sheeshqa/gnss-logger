@@ -58,7 +58,9 @@ class SettingsPage(QWidget):
         form = QFormLayout(group)
         self.output = QLineEdit()
         self.daily_root = QLineEdit()
-        for label, field in ((self.tr('Каталог UBX'), self.output),
+        self.user_root = QLineEdit()
+        for label, field in ((self.tr('Внутренние метаданные сессий'), self.output),
+                             (self.tr('Каталог пользовательских UBX'), self.user_root),
                              (self.tr('Каталог суточных данных'), self.daily_root)):
             row = QHBoxLayout()
             row.addWidget(field)
@@ -67,6 +69,10 @@ class SettingsPage(QWidget):
             row.addWidget(button)
             form.addRow(label, row)
         self.daily_root.setPlaceholderText(self.tr('Пусто — суточная проекция отключена'))
+        self.daily_root.setToolTip(self.tr('Непустой путь включает суточную проекцию. '
+            'При заданном каталоге пользовательских UBX этот путь не используется для её размещения; '
+            'он применяется только при пустом каталоге пользовательских UBX.'))
+        self.user_root.setPlaceholderText(self.tr('Пусто — прежнее расположение файлов'))
         self.station = QLineEdit('GNSS')
         self.baud = QSpinBox()
         self.baud.setRange(1, 2147483647)
@@ -183,7 +189,7 @@ class SettingsPage(QWidget):
         if not self.operational:
             return
         recording = preferences.get('recording', {})
-        for name in ('output', 'daily_root', 'station'):
+        for name in ('output', 'daily_root', 'user_root', 'station'):
             getattr(self, name).setText(str(recording.get(name) or ''))
         for name, default in (('baud', 115200), ('expected_hz', 1)):
             getattr(self, name).setValue(recording.get(name, default))
@@ -206,6 +212,8 @@ class SettingsPage(QWidget):
         for name in ('output', 'station'):
             recording[name] = getattr(self, name).text().strip()
         recording['daily_root'] = self.daily_root.text().strip() or None
+        if 'user_root' in recording or self.user_root.text().strip():
+            recording['user_root'] = self.user_root.text().strip() or None
         for name in ('baud', 'expected_hz'):
             recording[name] = getattr(self, name).value()
         recording['seconds'] = None if self.until_stop.isChecked() else self.seconds.value()

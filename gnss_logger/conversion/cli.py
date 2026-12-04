@@ -14,6 +14,8 @@ def add_command(sub):
     command.add_argument('--config',type=Path,help='TOML settings')
     command.add_argument('--output',type=Path,help='Root for unique per-operation OBS/NAV and report directories')
     command.add_argument('--dry-run',action='store_true',help='Show arguments and destinations without publishing files')
+    command.add_argument('--human-names',action='store_true',
+                         help='Use human-readable operation directories; verified recording layouts enable this automatically')
     command.add_argument('--allow-obs-without-nav',action='store_true',
                          help='Publish validated OBS when requested NAV is missing; incomplete status and exit code 3')
 

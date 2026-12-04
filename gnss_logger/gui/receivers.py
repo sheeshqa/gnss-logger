@@ -67,7 +67,7 @@ class MockReceiverBackend(ReceiverBackend):
             raise ValueError('Synthetic recording station must start with MOCK')
         root = getattr(self, 'mock_root', None)
         if root is not None:
-            for path in (settings.output, settings.daily_root):
+            for path in (settings.output, settings.daily_root, settings.user_root):
                 if path is not None and not path.resolve().is_relative_to(root.resolve()):
                     raise ValueError('MOCK recording directories must stay inside the synthetic workspace')
         controller = RecordController(

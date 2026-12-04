@@ -158,7 +158,7 @@ class SettingsBridge(QObject):
         if self.window.mock_root is None:
             return
         root = self.window.mock_root.resolve()
-        paths = [values['recording']['output'], values['recording']['daily_root'], values['conversion']['config_path']]
+        paths = [values['recording']['output'], values['recording']['daily_root'], values['recording']['user_root'], values['conversion']['config_path']]
         for rows in values['history'].values():
             paths.extend(rows)
         if any(path is not None and not Path(path).resolve().is_relative_to(root) for path in paths):
@@ -218,6 +218,7 @@ class SettingsBridge(QObject):
         values, self._pending_recording = self._pending_recording, None
         page = self.window.recording
         page.output.setText(values['output'])
+        page.user_root.setText(values['user_root'] or '')
         if values['daily_root'] is not None:
             page.daily_root.setText(values['daily_root'])
         page.daily_enabled.setChecked(values['daily_root'] is not None)

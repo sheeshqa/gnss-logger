@@ -252,6 +252,7 @@ class ConversionPage(QWidget):
             output=settings.output_root,
             input=None if session else self._absolute(self.source.text()),
             run_id=self.session_id.text().strip() if session else None,
+            human_names=True,
             allow_obs_without_nav=settings.allow_obs_without_nav)
 
     def _changed(self, *_):

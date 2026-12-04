@@ -8,6 +8,8 @@ from typing import Mapping, Optional, Protocol, Sequence
 import math
 import re
 
+from .cadence import validate_rate
+
 
 class State(str, Enum):
     STARTING = "STARTING"
@@ -175,6 +177,7 @@ class RecordSettings:
     station: str = "UBX1"
     retention_policy: str = "keep_all"
     daily_root: Optional[Path] = None
+    user_root: Optional[Path] = None
 
     def __post_init__(self):
         if not isinstance(self.output, Path) or not self.initial_port.strip() or not isinstance(self.binding, DeviceBinding):
@@ -183,12 +186,19 @@ class RecordSettings:
             raise ValueError("Duration must be finite and positive")
         if type(self.baud) is not int or self.baud <= 0:
             raise ValueError("Baud must be positive")
-        if type(self.expected_hz) not in (int, float) or not math.isfinite(self.expected_hz) or self.expected_hz <= 0:
-            raise ValueError("Expected rate must be positive")
+        validate_rate(self.expected_hz)
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", self.station):
             raise ValueError("Invalid station identifier")
         if self.retention_policy != "keep_all":
             raise ValueError("Stage 2 cannot automatically delete source data")
+        if self.user_root is not None:
+            if not isinstance(self.user_root, Path):
+                raise ValueError('user_root must be a Path')
+            from ..capture.names import station_component
+            station_component(self.station)
+            internal, user = self.output.resolve(), self.user_root.resolve()
+            if internal == user or internal in user.parents or user in internal.parents:
+                raise ValueError('Internal output and user root must be separate directory trees')
         if self.daily_root is not None:
             if not isinstance(self.daily_root, Path):
                 raise ValueError('daily_root must be a Path')

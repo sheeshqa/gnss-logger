@@ -48,7 +48,7 @@ def existing(receipt, key, outputs):
 
 def legacy(root, key, outputs):
     """Stage 3.1 reports can prove an older pair using the same provenance."""
-    for path in root.glob('conversion-*.json'):
+    for path in root.glob('*.json'):
         if path.is_symlink():
             continue
         try:

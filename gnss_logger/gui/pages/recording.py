@@ -116,11 +116,20 @@ class RecordingPage(QWidget):
         self.parameters = QGroupBox(self.tr('Параметры записи'))
         form = QFormLayout(self.parameters)
         self.output = QLineEdit(str(root / 'internal' / 'runs'))
+        self.user_root = QLineEdit(str(root / 'data' / 'recordings'))
+        self.user_root.setPlaceholderText(self.tr('Пусто — прежнее расположение файлов'))
         self.daily_root = QLineEdit(str(root / 'data'))
         self.daily_enabled = QCheckBox(self.tr('Сохранять суточную проекцию'))
+        projection_help = self.tr('Суточная проекция включается только этим флажком. '
+                                  'При заданной папке пользовательских UBX путь суточной папки не используется; '
+                                  'он применяется только при пустой папке пользовательских UBX.')
+        self.daily_enabled.setToolTip(projection_help)
+        self.daily_root.setToolTip(projection_help)
         self.output_browse = QPushButton(self.tr('Выбрать папку записи…'))
         self.daily_browse = QPushButton(self.tr('Выбрать папку суточных данных…'))
-        for label, edit, button in ((self.tr('Папка записи'), self.output, self.output_browse),
+        self.user_browse = QPushButton(self.tr('Выбрать папку UBX…'))
+        for label, edit, button in ((self.tr('Внутренние метаданные сессий'), self.output, self.output_browse),
+                                    (self.tr('Папка пользовательских UBX'), self.user_root, self.user_browse),
                                     (self.tr('Папка суточных данных'), self.daily_root, self.daily_browse)):
             row = QHBoxLayout()
             row.addWidget(edit)
@@ -152,6 +161,12 @@ class RecordingPage(QWidget):
         self.auto_configured = QCheckBox(self.tr('Подготовить Auto по текущему профилю страницы «Конвертация» (до Start)'))
         self.auto_enabled = QCheckBox(self.tr('Auto On — принимать новые завершённые сегменты'))
         self.cancel_auto = QPushButton(self.tr('Cancel current auto — отменить только текущее задание'))
+        self.resume_auto = QPushButton(self.tr('Возобновить отложенные Auto (до 32 за запрос)'))
+        self.resume_auto.setObjectName('resume_auto')
+        self.resume_auto.setEnabled(False)
+        self.auto_resume_status = QLabel()
+        self.auto_resume_status.setWordWrap(True)
+        self.auto_resume_status.setTextFormat(Qt.TextFormat.PlainText)
         self.auto_status = QLabel(self.tr('Auto не настроен. Нужны профиль и суточная проекция.'))
         self.auto_status.setWordWrap(True)
         self.auto_status.setTextFormat(Qt.TextFormat.PlainText)
@@ -166,6 +181,8 @@ class RecordingPage(QWidget):
         for widget in (self.auto_configured, self.auto_enabled, self.cancel_auto, self.auto_status):
             auto_layout.addWidget(widget)
         auto_layout.addWidget(self.auto_details)
+        auto_layout.addWidget(self.resume_auto)
+        auto_layout.addWidget(self.auto_resume_status)
         auto_layout.addWidget(self.auto_open_report)
         auto_layout.addWidget(self.auto_refresh_report)
         layout.addWidget(self.auto_box)
@@ -213,6 +230,7 @@ class RecordingPage(QWidget):
             raise ValueError(self.tr('Укажите станцию'))
         factor = self.duration_unit.currentData()
         return dict(output=absolute(self.output),
+                    user_root=absolute(self.user_root) if self.user_root.text().strip() else None,
                     daily_root=absolute(self.daily_root) if self.daily_enabled.isChecked() else None,
                     seconds=None if factor is None else float(self.duration.value() * factor),
                     station=station, expected_hz=float(self.expected_hz.value()))
@@ -269,6 +287,20 @@ class RecordingPage(QWidget):
             self.auto_enabled.setChecked(state.get('auto_enabled', False))
             self.auto_enabled.blockSignals(False)
         automatic = state.get('auto_conversion') or {}
+        self.resume_auto.setEnabled(bool(state.get('can_resume_auto')) and active
+                                    and capable and state.get('auto_enabled', False)
+                                    and not state['closing'])
+        self.auto_resume_status.setText(self.tr(
+            'Отложенные (снимок): {count}; журнал: {path}\n'
+            'Последнее возобновление: {feedback}\n'
+            'Запрос ограничен 32 заданиями; принятие запроса не означает завершение всех отложенных.').format(
+                count=(automatic.get('ledger_counts') or {}).get('deferred', automatic.get('deferred', '—')),
+                path=automatic.get('ledger_path') or '—',
+                feedback=json.dumps(dict(
+                    last_resume=automatic.get('last_resume') or state.get('auto_resume_feedback'),
+                    worker_enabled=automatic.get('enabled'),
+                    admission_failed=(automatic.get('statuses') or {}).get('ADMISSION_FAILED', 0),
+                    last_error=automatic.get('last_error')), ensure_ascii=False, default=str)))
         self.auto_refresh_report.setEnabled(not state['closing'] and bool(automatic.get('last_report')))
         self.cancel_auto.setEnabled(active and capable and bool(automatic.get('active')))
         self.auto_status.setText(self.tr('Auto: ') + json.dumps(automatic or {
@@ -285,8 +317,14 @@ class RecordingPage(QWidget):
     def render_identity(self, payload):
         identity = payload.get('identity') or {}
         binding = payload.get('binding') or {}
+        timing = (payload.get('report') or {}).get('timing') or {}
+        observed = timing.get('observed_rate') or {}
         self.identity.setText(self.tr('MON-VER: модель / прошивка / протокол: ') +
                               json.dumps(identity, ensure_ascii=False, default=str) +
+                              '\n' + self.tr('Наблюдаемая частота, Гц: ') +
+                              str(observed.get('observed_hz', '—')) +
+                              '\n' + self.tr('Предупреждение о несовпадении частоты: ') +
+                              str(timing.get('rate_mismatch_warning') or self.tr('нет')) +
                               '\n' + self.tr('Привязка USB: ') + json.dumps(binding, ensure_ascii=False, default=str) +
                               '\n' + self.tr('Идентификация и метаданные USB из диагностики: ') +
                               json.dumps({key: value for key, value in (payload.get('report') or {}).items()
@@ -326,6 +364,10 @@ class RecordingPage(QWidget):
             self.tr('Ошибки декодирования'): diag.get('decode_errors', missing),
             self.tr('Ошибки контрольной суммы'): diag.get('checksum_errors', missing),
             self.tr('Разрывы'): report.get('gap_events', timing.get('gap_events', missing)),
+            self.tr('Основание разрывов (не доказательство потери)'): timing.get('gap_basis', missing),
+            self.tr('Наблюдаемая частота, Гц'): (timing.get('observed_rate') or {}).get('observed_hz', missing),
+            self.tr('Достоверность наблюдаемой частоты'): (timing.get('observed_rate') or {}).get('confidence', missing),
+            self.tr('Предупреждение о несовпадении частоты'): timing.get('rate_mismatch_warning') or self.tr('нет'),
             self.tr('Регистрация'): report.get('registration', missing),
             self.tr('Причина остановки'): detail.get('stop_reason', missing),
             self.tr('Код завершения'): detail.get('exit_code', missing),

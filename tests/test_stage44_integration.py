@@ -226,8 +226,8 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(window.latest_record_report['registration'], 'STOPPED_COMPLETE')
         self.assertTrue(window.delivery_on_ui_thread)
 
-    def test_auto_failure_does_not_stop_recording_and_final_queue_is_reported(self):
-        self.backend.scenario = 'failed'
+    def test_unregistered_auto_source_is_refused_without_stopping_recording_and_reported(self):
+        self.backend.scenario = 'success'
         window = MainWindow(MockReceiverBackend(interval=.01), operational=True,
                             conversion_backend=self.backend)
         self.owners.append(window)
@@ -244,20 +244,20 @@ class IntegrationTests(unittest.TestCase):
         page.auto_configured.setChecked(True)
         page.auto_enabled.setChecked(True)
         page.duration_unit.setCurrentIndex(page.duration_unit.findData(None))
-        window.conversion.scenario.setCurrentIndex(window.conversion.scenario.findData('failed'))
+        window.conversion.scenario.setCurrentIndex(window.conversion.scenario.findData('success'))
         window._start_recording()
         self.wait(lambda: recording._handle.snapshot()['recording']['extensions'][
             'gnss_logger.diagnostics']['RAWX']['epochs'] >= 2)
         handle = recording._handle
-        # Feed the existing committed-segment callback a completed synthetic
-        # artifact while the recorder is active. No GUI file-polling/rotation.
-        source = self.backend.make_fixture('failed')
+        # A synthetic file outside this attempt's registered closed artifacts
+        # must be refused even with the active run ID and a valid fingerprint.
+        source = self.backend.make_fixture('success')
         artifact = dict(path=str(source), run_id=handle.controller.run_id,
                         attempt_id='b'*32, artifact_id='c'*32, utc_day='2026-10-28',
                         **file_fingerprint(source))
-        self.assertTrue(handle.controller.on_segment(artifact))
-        self.wait(lambda: handle.snapshot()['auto_conversion']['statuses'].get('FAILED') == 1)
-        self.wait(lambda: 'FAILED' in page.auto_details.text())
+        self.assertFalse(handle.controller.on_segment(artifact))
+        self.wait(lambda: handle.snapshot()['auto_conversion']['statuses'].get('ADMISSION_FAILED') == 1)
+        self.wait(lambda: 'ADMISSION_FAILED' in page.auto_status.text())
         before = handle.snapshot()['recording']['accounting']['received']
         page.auto_enabled.setChecked(False)
         self.assertFalse(handle.snapshot()['stop_requested'])
@@ -265,11 +265,15 @@ class IntegrationTests(unittest.TestCase):
         self.assertFalse(handle.snapshot()['auto_conversion']['enabled'])
         # The last-result label may legitimately advance to the initial
         # control-only segment's SKIPPED report. The cumulative queue summary
-        # must retain the failure even after Auto admission is switched off.
+        # must retain the refusal even after Auto admission is switched off.
         summary = json.loads(page.auto_status.text().split(': ', 1)[1])
-        self.assertEqual(summary['statuses'].get('FAILED'), 1)
+        self.assertEqual(summary['statuses'].get('ADMISSION_FAILED'), 1)
         recording.stop_recording()
         self.wait(lambda: not recording.busy)
         report = window.latest_record_report
-        self.assertEqual(report['registration'], 'STOPPED_COMPLETE')
-        self.assertEqual(report['extensions']['gnss_logger.conversion']['statuses']['FAILED'], 1)
+        self.assertEqual(report['registration'], 'STOPPED_COMPLETE', report)
+        automatic = report['extensions']['gnss_logger.conversion']
+        self.assertEqual(automatic['statuses']['ADMISSION_FAILED'], 1)
+        self.assertEqual(automatic['statuses'].get('FAILED', 0), 0)
+        self.assertEqual(json.loads(Path(automatic['summary_path']).read_text(
+            encoding='utf-8'))['statuses']['ADMISSION_FAILED'], 1)

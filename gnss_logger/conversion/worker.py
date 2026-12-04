@@ -7,6 +7,15 @@ from threading import Event, Lock, Thread
 
 from .service import ConversionRequest, execute
 from .selection import Source
+from .auto_ledger import AutoLedger
+
+
+class AutoWorkerError(RuntimeError):
+    """Auto failed after draining; summary can be attached to a recording report."""
+
+    def __init__(self, summary):
+        super().__init__('Auto ledger/recovery failed')
+        self.summary = summary
 
 
 class SegmentWorker:
@@ -17,7 +26,15 @@ class SegmentWorker:
         self.args = self.request
         self.receiver_model = receiver_model
         self._execute_call = execute_call
+        if type(capacity) is not int or capacity < 1:
+            raise ValueError('capacity must be positive')
         self.queue = Queue(maxsize=capacity)
+        self._ledger = None
+        self._validator = None
+        self._resume_limit = None
+        self._resume_lock = Lock()
+        self._ledger_error = None
+        self._pending_ids = set()
         self.closed = Event()
         self.enabled = Event()
         self.enabled.set()
@@ -30,9 +47,93 @@ class SegmentWorker:
         self.thread = Thread(target=self._run, name='gnss-convbin')
         self.thread.start()
 
+    def configure_ledger(self, path, *, validator=None):
+        """Opt in before the first submit; same path is idempotent.
+
+        validator(artifact, ledger_path) may impose additional parent authority.
+        Ledger errors propagate on admission; background errors make finish fail.
+        """
+        with self._lock:
+            if self._ledger is not None:
+                if Path(path).absolute() != self._ledger.path:
+                    raise ValueError('Worker already bound to another ledger')
+                return
+            if self.closed.is_set() or self._pending_ids or self.counts or self.deferred:
+                raise ValueError('Configure ledger before admission')
+            ledger = AutoLedger(path)
+            self._ledger = ledger
+            self._validator = validator
+
+    def _verify(self, artifact, *, check_content=True):
+        self._ledger.verify(artifact, check_content=check_content)
+        if check_content and self._validator is not None:
+            self._validator(dict(artifact), self._ledger.path)
+
+    def request_resume(self, limit=32):
+        """Cheap UI signal; disk scan runs on the conversion worker thread."""
+        self._check_limit(limit)
+        if (self.closed.is_set() or self._ledger is None or not self.enabled.is_set()
+                or self._ledger_error is not None):
+            return False
+        with self._resume_lock:
+            self._resume_limit = limit
+        return True
+
+    def _check_limit(self, limit):
+        if type(limit) is not int or not 1 <= limit <= self.queue.maxsize:
+            raise ValueError('Resume limit must be within queue capacity')
+
+    def resume_deferred(self, limit=32):
+        """Explicitly recover deferred, disabled and crash-interrupted entries."""
+        self._check_limit(limit)
+        with self._lock:
+            if self._ledger is None:
+                raise ValueError('No ledger configured')
+            ledger = self._ledger
+            end = ledger.path.stat().st_size
+            if not self.enabled.is_set() or self.closed.is_set():
+                return dict(admitted=0, queued=self.queue.qsize(), ledger_path=str(ledger.path))
+        admitted = 0
+        # Scan a committed prefix: concurrent admissions may append after end.
+        # Neither the disk index nor content hashing holds the admission lock.
+        for row in ledger.current(end):
+            artifact = row['artifact']
+            with self._lock:
+                if admitted >= limit or self.queue.full() or self.closed.is_set() or not self.enabled.is_set():
+                    break
+                if row['state'] == 'completed' or artifact['artifact_id'] in self._pending_ids:
+                    continue
+            self._verify(artifact)
+            with self._lock:
+                if self.closed.is_set() or not self.enabled.is_set() or self.queue.full():
+                    break
+                latest = ledger.latest(artifact['artifact_id'])
+                if latest is None or latest['state'] == 'completed' or artifact['artifact_id'] in self._pending_ids:
+                    continue
+                if latest['artifact'] != artifact:
+                    raise ValueError('Conflicting auto artifact identity')
+                if self._submit(artifact, recovery=True):
+                    admitted += 1
+        return dict(admitted=admitted, queued=self.queue.qsize(), ledger_path=str(ledger.path))
+
     def submit(self, artifact):
         with self._lock:
-            if self.closed.is_set() or not self.enabled.is_set():
+            if self.closed.is_set():
+                return False
+            if self._ledger_error is not None:
+                raise RuntimeError('Auto ledger failed') from self._ledger_error
+            if self._ledger is not None:
+                artifact = {k: artifact[k] for k in AutoLedger.KEYS}
+                self._verify(artifact, check_content=False)
+                prior = self._ledger.latest(artifact['artifact_id'])
+                if prior is not None:
+                    if prior['artifact'] != artifact:
+                        raise ValueError('Conflicting auto artifact identity')
+                    return False
+                if not self.enabled.is_set():
+                    self._ledger.append(artifact, 'disabled')
+                    return False
+            elif self.closed.is_set() or not self.enabled.is_set():
                 return False
             return self._submit(artifact)
 
@@ -40,6 +141,17 @@ class SegmentWorker:
         """Control admission only; queued and current work finish normally."""
         with self._lock:
             self.enabled.set() if enabled else self.enabled.clear()
+
+    def record_admission_failure(self, error):
+        """Parent callback refused admission: expose failure without claiming durability.
+
+        Stop admission until an explicit user enable; already queued work keeps
+        its existing Off/Cancel semantics. No artifact ID is retained here.
+        """
+        with self._lock:
+            self.counts['ADMISSION_FAILED'] += 1
+            self.last_error = str(error)[:2048]
+            self.enabled.clear()
 
     def cancel_current(self):
         with self._lock:
@@ -54,22 +166,45 @@ class SegmentWorker:
             return deepcopy(dict(enabled=self.enabled.is_set(), closed=self.closed.is_set(),
                 active=self._current_cancel is not None, queued=self.queue.qsize(),
                 statuses=dict(self.counts), deferred=self.deferred,
-                last_report=self.last_report, last_error=self.last_error))
+                last_report=self.last_report, last_error=self.last_error,
+                ledger_path=str(self._ledger.path) if self._ledger else None,
+                ledger_counts=self._ledger.counts() if self._ledger else None,
+                background_error=str(self._ledger_error)[:2048] if self._ledger_error is not None else None))
 
-    def _submit(self, artifact):
+    def _submit(self, artifact, recovery=False):
         source = Source(Path(artifact['path']), run_id=artifact['run_id'],
                         attempt_id=artifact['attempt_id'], artifact_id=artifact['artifact_id'],
                         size=artifact['bytes'], sha256=artifact['sha256'],
                         utc_day=artifact['utc_day'], receiver_model=self.receiver_model)
+        if self._ledger is not None:
+            if self.queue.full():
+                if not recovery:
+                    self._ledger.append(artifact, 'deferred')
+                    self.deferred += 1
+                return False
+            self._ledger.append(artifact, 'accepted')
         try:
+            self._pending_ids.add(source.artifact_id)
             self.queue.put_nowait(source)
             return True
         except Full:
+            self._pending_ids.discard(source.artifact_id)
             self.deferred += 1
             return False
 
     def _run(self):
         while True:
+            with self._resume_lock:
+                limit, self._resume_limit = self._resume_limit, None
+            if limit is not None:
+                try:
+                    self.resume_deferred(limit)
+                except Exception as error:
+                    with self._lock:
+                        self._ledger_error = error
+                        self.enabled.clear()
+                        self.counts['BACKGROUND_FAILED'] += 1
+                        self.last_error = str(error)[:2048]
             try:
                 source = self.queue.get(timeout=0.25)
             except Empty:
@@ -79,25 +214,46 @@ class SegmentWorker:
             try:
                 with self._lock:
                     self._current_cancel = Event()
+                    if self._ledger is not None:
+                        artifact = dict(path=str(source.path), run_id=source.run_id,
+                            attempt_id=source.attempt_id, artifact_id=source.artifact_id,
+                            bytes=source.size, sha256=source.sha256, utc_day=source.utc_day)
+                if self._ledger is not None:
+                    # Hash and parent validation never hold the admission/UI lock.
+                    self._verify(artifact)
+                    with self._lock:
+                        self._ledger.append(artifact, 'processing')
                 report = (self._execute_call or execute)(self.request, sources=[source], cancel=self._current_cancel,
                                  **({'settings': self.settings} if self.settings is not None else {}))
                 errors = report['errors'] + report['segments'][0]['errors'] if report['segments'] else report['errors']
                 with self._lock:
+                    if self._ledger is not None:
+                        self._ledger.append(artifact, 'completed', report['status'])
                     self.counts[report['status']] += 1
                     self.last_report = report.get('report_path')
                     if errors:
                         self.last_error = errors[-1]
             except Exception as error:
                 with self._lock:
+                    if self._ledger is not None:
+                        self._ledger_error = error
+                        self.enabled.clear()
                     self.counts['FAILED'] += 1
-                    self.last_error = str(error)
+                    self.last_error = str(error)[:2048]
             finally:
                 with self._lock:
                     self._current_cancel = None
+                    self._pending_ids.discard(source.artifact_id)
 
     def finish(self):
         with self._lock:
             self.closed.set()
         self.thread.join()
-        return dict(statuses=dict(self.counts), deferred=self.deferred,
-                    last_report=self.last_report, last_error=self.last_error)
+        try:
+            result = self.snapshot()
+        finally:
+            if self._ledger is not None:
+                self._ledger.close()
+        if self._ledger_error is not None:
+            raise AutoWorkerError(result) from self._ledger_error
+        return result

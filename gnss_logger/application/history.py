@@ -122,6 +122,9 @@ class HistoryService:
             diagnostics.append(row)
 
     def _read(self, path):
+        if path.name in ('layout.json', 'session.json'):
+            from ..recording.layout import read_layout
+            return _object(read_layout(path), 'metadata')
         value = json.loads(path.read_text(encoding='utf-8-sig'),
                            parse_constant=lambda value: (_ for _ in ()).throw(ValueError('Nonfinite JSON')))
         return _object(value, 'metadata')
@@ -292,7 +295,110 @@ class HistoryService:
             paths = self._discover(roots, ('manifest.json', 'manifest.start.json', 'report.json'))
             directories = {p.parent for p in paths if stage1 or p.parent.parent.name == 'attempts'}
             sessions.extend(self._session(directory, stage1) for directory in sorted(directories))
+        for session in sessions:
+            self._human(session)
         return sessions
+
+    def _layout(self, path, session):
+        """Validate presentation against authoritative IDs, paths and fingerprints."""
+        if path.is_symlink():
+            raise ValueError('Symlink layout metadata')
+        value = self._read(path)
+        if (value.get('schema_id') != 'gnss_logger.data_layout'
+                or type(value.get('schema_version')) is not int or value['schema_version'] != 1):
+            raise ValueError('Unsupported layout schema')
+        directory = Path(session['session_key'])
+        for key in ('run_id', 'attempt_id'):
+            if not session.get(key) or value.get(key) != session[key]:
+                raise ValueError('Layout ownership conflict')
+        for key, expected in (('metadata_directory', directory),
+                              ('manifest_path', directory / 'manifest.json')):
+            if not _text(value.get(key)) or not Path(value[key]).is_absolute() or Path(value[key]).resolve() != expected:
+                raise ValueError('Layout metadata locator conflict')
+        root = Path(value['user_root'])
+        folder = Path(value['session_directory'])
+        if (not root.is_absolute() or not folder.is_absolute()
+                or not folder.resolve().is_relative_to(root.resolve()) or folder.resolve() == root.resolve()):
+            raise ValueError('Layout directory escapes user root')
+        for key in ('base', 'station'):
+            if not _text(value.get(key)) or re.fullmatch(r'[A-Za-z0-9_-]+', value[key]) is None:
+                raise ValueError('Invalid layout display token')
+        if value.get('model') is not None and value['model'] != session.get('model'):
+            raise ValueError('Layout model conflict')
+        if value.get('reference_utc') is not None:
+            from ..recording.contracts import utc
+            stamp = utc(value['reference_utc'])
+        else:
+            stamp = None
+        from ..capture.names import station_component
+        parameters = (session.get('manifest') or session.get('report') or {}).get('parameters', {})
+        if value['station'] != station_component(parameters.get('station', 'UNKNOWN')).upper():
+            raise ValueError('Layout station conflict')
+        model = value['model'] or 'UNKNOWN'
+        base = value['station'] + '_' + model + '_' + (stamp.strftime('%Y%m%d_%H%M%S') if stamp else 'UNDATED')
+        parent = root.resolve() / value['station'] / model
+        parent = parent / stamp.strftime('%Y') / stamp.strftime('%m') if stamp else parent / 'undated'
+        if (value['base'] != base or folder.resolve().parent != parent
+                or re.fullmatch(re.escape(base) + r'(?:_r[0-9]{3,})?', folder.name) is None):
+            raise ValueError('Layout naming context conflict')
+        if value.get('commit_state') != 'PROVISIONAL':
+            raise ValueError('Unsupported layout commit state')
+        seen = set()
+        for row in _rows(value.get('artifacts'), 'layout artifacts'):
+            identifier = row.get('artifact_id')
+            matches = [a for a in session['artifacts'] if a.get('artifact_id') == identifier]
+            if identifier in seen or len(matches) != 1:
+                raise ValueError('Layout artifact ownership conflict')
+            seen.add(identifier)
+            artifact = matches[0]
+            role = row.get('role')
+            if (role not in ('PRIMARY', 'DAILY', 'UNDATED') or role != artifact['kind']
+                    or type(row.get('index')) is not int or row['index'] < 1):
+                raise ValueError('Invalid layout artifact role or index')
+            raw = row.get('path')
+            if (not _text(raw) or not Path(raw).is_absolute()
+                    or str(Path(raw).resolve()) != artifact['path']
+                    or not Path(raw).resolve().is_relative_to(folder.resolve() / 'ubx' /
+                           ('primary' if role == 'PRIMARY' else 'segments'))):
+                raise ValueError('Layout artifact locator conflict')
+            metadata = artifact['metadata']
+            if metadata.get('state') != 'CLOSED_COMPLETE' or _fingerprint(metadata) is None:
+                raise ValueError('Layout artifact is not closed with a recorded fingerprint')
+            if any(row.get(k) != metadata.get(k) for k in ('bytes', 'sha256', 'state')):
+                raise ValueError('Layout artifact metadata conflict')
+            ranges = metadata.get('source_ranges', []) if role == 'PRIMARY' else [dict(
+                journal_id=metadata['journal_id'], start=metadata['source_start'],
+                end=metadata['source_end'], range_index=str(directory / 'projection-ranges.jsonl'),
+                coverage='ENVELOPE_ONLY_USE_FRAME_RANGES_BY_ARTIFACT_ID')]
+            if row.get('source_ranges') != ranges:
+                raise ValueError('Layout source ranges conflict')
+            if row.get('stem') != Path(raw).stem:
+                raise ValueError('Layout stem conflict')
+        if not seen:
+            raise ValueError('Layout has no authoritative artifact mapping')
+        return value
+
+    def _human(self, session):
+        session['layout'] = None
+        session['display_label'] = ' / '.join(str(v) for v in
+            (session.get('model'), session.get('started_utc')) if v) or 'Unknown session'
+        path = Path(session['session_key']) / 'layout.json'
+        if session['stage'] == 2 and path.exists():
+            try:
+                value = self._layout(path, session)
+                session['layout'] = value
+                session['display_label'] = value['base']
+                session['paths']['user_session'] = value['session_directory']
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+                self._error(path, error, session['diagnostics'])
+        entries = {r['artifact_id']: r for r in (session['layout'] or {}).get('artifacts', [])}
+        for artifact in session['artifacts']:
+            entry = entries.get(artifact.get('artifact_id'), {})
+            artifact['role'] = artifact.get('kind')
+            artifact['segment_index'] = entry.get('index')
+            artifact['display_label'] = ('%s s%03d' % (artifact['role'], entry['index'])
+                if entry and artifact['role'] != 'PRIMARY' else artifact['role'])
+        session['ubx_files'] = deepcopy(session['artifacts'])
 
     def _conversion(self, path):
         value = self._read(path)
@@ -347,6 +453,16 @@ class HistoryService:
         # Receipts have source-derived names: inspect JSON metadata, never UBX names.
         for path in self._discover(self.conversion_roots, ('*.json',)):
             try:
+                value = self._read(path)
+                if value.get('schema_id') == 'gnss_logger.data_layout':
+                    directory = _path(value.get('metadata_directory'), path.parent)
+                    if not any(directory.is_relative_to(root) for root in self.recording_roots):
+                        raise ValueError('Layout metadata outside recording roots')
+                    session = self._session(directory, False)
+                    self._layout(path, session)
+                    if path not in (directory / 'layout.json', Path(value['session_directory']) / 'session.json'):
+                        raise ValueError('Unexpected layout sidecar location')
+                    continue
                 conversions.append(self._conversion(path))
             except (OSError, ValueError, TypeError, KeyError, RuntimeError, RecursionError) as error:
                 self._error(path, error)

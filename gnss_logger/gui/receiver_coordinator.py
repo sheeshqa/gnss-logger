@@ -39,6 +39,7 @@ class ReceiverCoordinator(QObject):
         self._auto_enabled = False
         self._auto_capable = False
         self._auto_snapshot = None
+        self._auto_resume_feedback = None
         self._auto_report_task = None
         self._auto_report_delivered = False
         self._auto_report_path = None
@@ -63,8 +64,30 @@ class ReceiverCoordinator(QObject):
                     binding=asdict(self.binding) if self.binding else None,
                     identity=deepcopy(self.identity), baud=self.baud,
                     recording_active=self._handle is not None,
+                    can_resume_auto=self._can_resume_auto(),
+                    auto_resume_feedback=self._auto_resume_feedback,
                     auto_capable=self._auto_capable if self._handle is not None else self._auto_settings is not None,
                     auto_enabled=self._auto_enabled, auto_conversion=deepcopy(self._auto_snapshot))
+
+    def _can_resume_auto(self):
+        return bool(self._handle is not None and not self.closing
+                    and not self._stop_requested and not self._record_complete
+                    and not self._terminal_received and self._auto_capable and self._auto_enabled
+                    and (self._auto_snapshot or {}).get('ledger_path')
+                    and (self._auto_snapshot or {}).get('enabled', True)
+                    and not (self._auto_snapshot or {}).get('closed', False)
+                    and callable(getattr(self._handle, 'request_auto_resume', None)))
+
+    @Slot()
+    def request_auto_resume(self):
+        """Signal the handle; durable work is scanned only by its worker."""
+        if not self._can_resume_auto():
+            return False
+        accepted = bool(self._handle.request_auto_resume())
+        self._auto_resume_feedback = ('Requested: up to 32 deferred jobs; completion not confirmed'
+                                      if accepted else 'Resume request not accepted')
+        self._notify()
+        return accepted
 
     def configure_auto(self, settings=None, enabled=False):
         if self.busy or self.closing:
@@ -275,13 +298,14 @@ class ReceiverCoordinator(QObject):
         try:
             settings = api.RecordSettings(initial_port=self.selected_device, binding=self.binding,
                                            baud=self.baud, **parameters)
-            if not settings.output.is_absolute() or (settings.daily_root is not None and
-                                                     not settings.daily_root.is_absolute()):
+            if any(path is not None and not path.is_absolute()
+                   for path in (settings.output, settings.daily_root, settings.user_root)):
                 raise ValueError('Recording directories must be absolute paths')
             handle = (self.provider.create_recording(settings, conversion_settings=self._auto_settings)
                       if self._auto_settings is not None else self.provider.create_recording(settings))
             self._auto_capable = self._auto_settings is not None
             self._auto_snapshot = None
+            self._auto_resume_feedback = None
             if self._auto_capable:
                 handle.set_auto_conversion(self._auto_enabled)
         except (ValueError, TypeError, OSError) as error:

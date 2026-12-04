@@ -36,7 +36,8 @@ class TimeTests(unittest.TestCase):
         self.assertTrue(t.update(raw(START-timedelta(seconds=1)),10**9)['release'])
         t=TimeResolver(); t.update(raw(),0); t.update(raw(START+timedelta(seconds=1)),10**9)
         self.assertIsNone(t.update((10,4,b''),7*10**9)['day'])
-        self.assertEqual(t.generation,1)
+        # Stale delivery is held for RAWX confirmation, not a receiver reset.
+        self.assertEqual(t.generation,0)
 
     def test_dates_and_long_measurement_period(self):
         for stamp in (datetime(2028,2,29,23,59,59,tzinfo=timezone.utc),
@@ -46,7 +47,8 @@ class TimeTests(unittest.TestCase):
             self.assertEqual(r['day'], (stamp+timedelta(seconds=1)).date().isoformat())
         t=TimeResolver(1/30)
         t.update(raw(),0)
-        self.assertEqual(t.ttl,90)
+        # Delivery staleness is independent of the configured expected rate.
+        self.assertEqual(t.ttl,5)
         self.assertEqual(t.update(raw(START+timedelta(seconds=30)),30*10**9)['day'],'2026-10-29')
 
     def test_framing_every_split_large_unknown_noise_and_tail(self):

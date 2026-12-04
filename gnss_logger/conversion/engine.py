@@ -17,6 +17,7 @@ from ..session import file_fingerprint
 from .config import COMBINED, GNSS, GROUPS, MASKS, SIGNALS
 from .rinex import observations, navigation
 from .results import OBS_ONLY, commit, existing, identity, legacy
+from .naming import output_stem
 
 
 def check_cancel(cancel):
@@ -163,7 +164,7 @@ def snapshot(source, target):
 
 
 def stage_report(settings, source, root, options):
-    outputs={key:str(root/(source.path.stem+'.'+key)) for key in ('obs','nav')
+    outputs={key:str(root/(output_stem(source)+'.'+key)) for key in ('obs','nav')
              if getattr(settings,key)}
     work=root/('.convbin-'+uuid.uuid4().hex)
     return dict(source={**asdict(source),'path':str(source.path)},outputs=outputs,
@@ -178,7 +179,7 @@ def convert(settings, source, report, dry_run, engine, cancel=None, *, invoke_ca
     report['status']='FAILED'
     if source.path.suffix.lower()!='.ubx' or source.path.is_symlink() or not source.path.is_file():
         raise ValueError('Expected a completed regular .ubx file: '+str(source.path))
-    receipt=work.parent/(source.path.stem+'.conversion.json')
+    receipt=work.parent/(output_stem(source)+'.conversion.json')
     occupied=os.path.lexists(receipt) or any(os.path.lexists(path) for path in outputs.values())
     if dry_run or occupied:
         fingerprint=file_fingerprint(source.path)

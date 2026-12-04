@@ -9,8 +9,12 @@ from ..timebase import rawx_utc
 
 
 class DailyWriter:
-    def __init__(self, root, station, day, generation, owners, artifact_directory, source_start):
-        self.handle, self.part, self.final = reserve(root, station, day)
+    def __init__(self, root, station, day, generation, owners, artifact_directory, source_start, layout=None):
+        self.layout_index = None
+        if layout is None:
+            self.handle, self.part, self.final = reserve(root, station, day)
+        else:
+            self.handle, self.part, self.final, self.layout_index = layout.reserve_segment(day)
         self.digest = hashlib.sha256()
         self.written = self.synced = 0
         self.write_failed = False

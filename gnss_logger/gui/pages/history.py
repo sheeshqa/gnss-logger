@@ -47,6 +47,8 @@ def display(value):
 
 
 def station(session):
+    if session.get('layout'):
+        return session['layout'].get('station')
     manifest = session.get('manifest') or {}
     report = session.get('report') or {}
     return (manifest.get('parameters') or report.get('parameters') or {}).get('station')
@@ -113,6 +115,22 @@ class HistoryPage(_LegacyHistoryPage):
         layout.addWidget(self.detail_text)
         self.paths = QComboBox()
         layout.addWidget(self.paths)
+        self.artifact_table = QTableWidget(0, 7)
+        self.artifact_table.setHorizontalHeaderLabels([
+            self.tr('Роль / №'), self.tr('Начало UTC'), self.tr('Окончание UTC'),
+            self.tr('Причина разделения'), self.tr('Байт'),
+            self.tr('Состояние при записи'), self.tr('Наличие сейчас')])
+        self.artifact_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        layout.addWidget(self.artifact_table)
+        folders = QHBoxLayout()
+        self.folder_buttons = {}
+        for role, label in (('session', 'Папка сессии'), ('PRIMARY', 'Первичный UBX'),
+                            ('segments', 'Сегменты UBX'), ('RINEX', 'Папка RINEX')):
+            button = QPushButton(self.tr(label))
+            button.clicked.connect(lambda checked=False, role=role: self._open_folder(role))
+            self.folder_buttons[role] = button
+            folders.addWidget(button)
+        layout.addLayout(folders)
         actions = QHBoxLayout()
         self.open_button = QPushButton(self.tr('Открыть выбранный путь'))
         self.copy_button = QPushButton(self.tr('Скопировать путь'))
@@ -175,7 +193,7 @@ class HistoryPage(_LegacyHistoryPage):
             if self.status_filter.currentData() and (session.get('registration') or session.get('state')) != self.status_filter.currentData():
                 continue
             if query and query not in ' '.join(str(session.get(k) or '') for k in
-                    ('session_key', 'session_id', 'run_id', 'attempt_id')).casefold() + ' ' + str(station(session) or '').casefold():
+                    ('session_key', 'session_id', 'run_id', 'attempt_id', 'display_label')).casefold() + ' ' + str(station(session) or '').casefold():
                 continue
             rows.append(session)
         self.table.blockSignals(True)
@@ -189,7 +207,7 @@ class HistoryPage(_LegacyHistoryPage):
                       station(session), session.get('duration_s'), size,
                       session.get('registration') or session.get('state'), session.get('recorded_integrity'),
                       ', '.join(c['status'] for c in session.get('conversions', [])) or None,
-                      session.get('warnings'), session.get('session_id') or session.get('run_id')]
+                      session.get('warnings'), session.get('display_label') or session.get('session_id') or session.get('run_id')]
             for column, value in enumerate(values):
                 item = QTableWidgetItem()
                 item.setData(Qt.ItemDataRole.DisplayRole, value if type(value) in (int, float) else display(value))
@@ -213,6 +231,9 @@ class HistoryPage(_LegacyHistoryPage):
             return
         self._detail = deepcopy(payload)
         self.paths.clear()
+        self.artifact_table.setRowCount(0)
+        for button in self.folder_buttons.values():
+            button.setEnabled(bool(payload))
         self.convert_button.setEnabled(bool(payload and payload.get('terminal') and not self._closing))
         if payload is None:
             self.detail_text.setPlainText(NO_DATA)
@@ -220,7 +241,7 @@ class HistoryPage(_LegacyHistoryPage):
         report = payload.get('report') or {}
         manifest = payload.get('manifest') or {}
         presented = present_result(report, conversions=payload.get('conversions', []))
-        fields = {name: payload.get(name) for name in ('session_key', 'session_id', 'run_id',
+        fields = {name: payload.get(name) for name in ('display_label', 'session_key', 'session_id', 'run_id',
                   'attempt_id', 'identity', 'model', 'started_utc', 'ended_utc', 'stop_reason',
                   'duration_s', 'registration', 'state', 'recorded_integrity')}
         diagnostics = presented['diagnostics']
@@ -240,11 +261,24 @@ class HistoryPage(_LegacyHistoryPage):
                       conversions=payload.get('conversions'), presentation=presented)
         self.detail_text.setPlainText('\n\n'.join(f'{name}: {display(value)}' for name, value in fields.items()))
         paths = dict(payload.get('paths') or {})
+        artifacts = payload.get('artifacts', [])
+        self.artifact_table.setRowCount(len(artifacts))
+        for row, artifact in enumerate(artifacts):
+            metadata = artifact.get('metadata') or {}
+            values = [artifact.get('display_label') or artifact.get('kind'),
+                      metadata.get('first_rawx_utc'), metadata.get('last_rawx_utc'),
+                      metadata.get('close_reason'), artifact.get('bytes'),
+                      artifact.get('state'), artifact.get('present')]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(display(value))
+                item.setToolTip(artifact.get('path', '') + '\n' + display(value))
+                self.artifact_table.setItem(row, column, item)
         paths['session'] = payload['session_key']
         for index, artifact in enumerate(payload.get('ubx_files', [])):
-            paths[f'UBX {index}'] = artifact.get('path')
+            label = artifact.get('display_label') or artifact.get('kind') or f'UBX {index}'
+            paths[f'{label} [{index}]'] = artifact.get('path')
             if artifact.get('path'):
-                paths[f'UBX directory {index}'] = str(Path(artifact['path']).parent)
+                paths[f'{label} folder [{index}]'] = str(Path(artifact['path']).parent)
         for conversion in payload.get('conversions', []):
             paths[conversion['path']] = conversion['path']
             for segment in conversion.get('segments', []):
@@ -255,6 +289,19 @@ class HistoryPage(_LegacyHistoryPage):
             if path:
                 self.paths.addItem(f'{label}: {path}', path)
 
+    def _open_folder(self, role):
+        """Select a convenient folder in the existing Open/Copy path control."""
+        prefixes = {'session': ('user_session:', 'session:'), 'PRIMARY': ('PRIMARY folder',),
+                    'segments': ('DAILY', 'UNDATED'), 'RINEX': ('RINEX directory:',)}
+        matches = [i for i in range(self.paths.count())
+                   if self.paths.itemText(i).startswith(prefixes[role])
+                   and Path(self.paths.itemData(i)).is_dir()]
+        if matches:
+            current = self.paths.currentIndex()
+            self.paths.setCurrentIndex(next((i for i in matches if i > current), matches[0]))
+            return self.open_selected_path()
+        return False
+
     def apply_state(self, view):
         if self.operational:
             self._closing = view.get('closing', False)
@@ -264,7 +311,11 @@ class HistoryPage(_LegacyHistoryPage):
     def open_selected_path(self):
         raw = self.paths.currentData()
         if raw and Path(raw).exists():
-            return QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(raw).resolve())))
+            path = Path(raw).resolve()
+            # Never launch a recorded UBX or a generated output as a program.
+            if path.is_file() and path.suffix.lower() != '.json':
+                path = path.parent
+            return QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
         return False
 
     def copy_selected_path(self):

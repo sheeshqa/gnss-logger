@@ -14,8 +14,9 @@ from .config import default_root, load
 from .engine import boundaries, check_cancel, convert, probe, stage_report
 from .selection import select
 from .results import SUCCESS
+from .naming import output_stem, reserve_operation, owned_naming, operation_parent
 
-HANDLED = (OSError, ValueError, subprocess.SubprocessError, KeyError, ImportError)
+HANDLED = (OSError, ValueError, subprocess.SubprocessError, KeyError, ImportError, TypeError)
 
 
 @dataclass(frozen=True)
@@ -28,13 +29,15 @@ class ConversionRequest:
     run_id: Optional[str] = None
     dry_run: bool = False
     allow_obs_without_nav: bool = False
+    human_names: bool = False
+    runs_root: Optional[Path] = None
 
     def __post_init__(self):
-        for name in ('config', 'output', 'input'):
+        for name in ('config', 'output', 'input', 'runs_root'):
             value = getattr(self, name)
             if value is not None and not isinstance(value, Path):
                 raise ValueError(name+' must be a Path or None')
-        for name in ('dry_run', 'allow_obs_without_nav'):
+        for name in ('dry_run', 'allow_obs_without_nav', 'human_names'):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(name+' must be boolean')
 
@@ -48,29 +51,44 @@ class ConversionRequest:
 
 
 def execute(request, sources=None, settings=None, cancel=None, progress=None, *, operation_id=None, invoke_call=None):
+    request=ConversionRequest.from_args(request)
     operation=operation_id or uuid.uuid4().hex
     if operation_id is not None and (not isinstance(operation_id,str) or len(operation_id) != 32
             or any(c not in '0123456789abcdef' for c in operation_id)):
         raise ValueError('operation_id must be a lowercase UUID hex string')
     root=(request.output or default_root()/'data/rinex').resolve()/('conversion-'+operation)
+    output_base=root.parent
     report=dict(schema_version=2,schema_id='gnss_logger.conversion',operation_id=operation,
         started_utc=utc_now(),gnss_logger_version=__version__,status='FAILED',dry_run=request.dry_run,
         config_path=str(request.config.resolve() if request.config else default_root()/'conversion.local.toml'),
         converter={},selected_inputs=[],segments=[],errors=[],warnings=[],boundaries=[])
     code=1
+    human=request.human_names
+    reserved=False
     try:
         settings=load(request.config) if settings is None else replace(settings)
+        if request.runs_root is not None:
+            settings=replace(settings,runs_root=request.runs_root)
         if request.allow_obs_without_nav:
             if not (settings.obs and settings.nav):
                 raise ValueError('--allow-obs-without-nav requires OBS and NAV enabled')
             settings=replace(settings,allow_obs_without_nav=True)
         root=(request.output or settings.output_root).resolve()/('conversion-'+operation)
+        output_base=root.parent
         report['output_directory']=str(root)
         report['settings']={key:str(value) if isinstance(value,Path) else value
                             for key,value in asdict(settings).items()}
         report['settings']['output_root']=str(root)
         check_cancel(cancel)
         sources=select(settings,request.input,request.run_id) if sources is None else sources
+        sources=tuple(replace(source,naming=owned_naming(source,settings.runs_root)) for source in sources)
+        human=human or any(source.naming is not None for source in sources)
+        if human:
+            root=reserve_operation(operation_parent(root.parent,sources,report['started_utc']),
+                                   operation,report['started_utc'],dry_run=request.dry_run,trusted_root=output_base)
+            reserved=True
+            report['output_directory']=str(root)
+            report['settings']['output_root']=str(root)
         report['selected_inputs']=[str(source.path) for source in sources]
         report['segments']=[dict(source={**asdict(source),'path':str(source.path)},
                                  status='NOT_RUN',validation={},warnings=[],errors=[])
@@ -80,11 +98,12 @@ def execute(request, sources=None, settings=None, cancel=None, progress=None, *,
                   **({'invoke_call':invoke_call} if invoke_call is not None else {}))
         if not request.dry_run:
             root.mkdir(parents=True,exist_ok=True)
+        mixed=len({s.naming['session_directory'] if s.naming else None for s in sources})>1
         for index,(source,segment) in enumerate(zip(sources,report['segments'])):
             check_cancel(cancel)
             try:
                 segment_root=root
-                if sum(s.path.stem.casefold()==source.path.stem.casefold() for s in sources)>1:
+                if mixed or sum(output_stem(s).casefold()==output_stem(source).casefold() for s in sources)>1:
                     segment_root=root/('segment-'+str(index+1))
                     if not request.dry_run:
                         segment_root.mkdir()
@@ -124,8 +143,12 @@ def execute(request, sources=None, settings=None, cancel=None, progress=None, *,
                   summary=dict(Counter(segment['status'] for segment in report['segments'])))
     if not request.dry_run:
         try:
+            if human and not reserved:
+                root=reserve_operation(root.parent/'failed_operations',operation,report['started_utc'],
+                                       trusted_root=output_base)
+                report['output_directory']=str(root)
             root.mkdir(parents=True,exist_ok=True)
-            destination=root/('conversion-'+operation+'.json')
+            destination=root/('operation.json' if human else 'conversion-'+operation+'.json')
             temporary=destination.with_suffix('.json.tmp')
             report['report_path']=str(destination)
             write_new_json(temporary,report)

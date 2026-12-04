@@ -121,6 +121,8 @@ class MockConversionBackend(ProductionConversionBackend):
         if request.config is not None:
             self._inside(request.config)
         settings = self.load_settings(request.config) if settings is None else replace(settings)
+        if request.runs_root is not None:
+            settings = replace(settings, runs_root=self._inside(request.runs_root))
         self._check_settings(settings)
         if scenario == 'warnings':
             # Request a supported group absent from the synthetic source. The

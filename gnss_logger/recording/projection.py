@@ -38,6 +38,11 @@ class Projection:
         self.active = self.held = self.last_range = None
         self.failed = self.finished = False
         self.last_record = None
+        self.layout = None
+        self.naming_time = TimeResolver(expected_hz)
+        self.naming_framer = Framer()
+        self.naming_offset = 0
+        self.layout_indexes = {}
 
     def event(self, kind, reason, day=None, previous_day=None, artifact_id=None, offset=None):
         self.emit(kind, reason, dict(artifact_id=artifact_id, source_offset=self.cursor if offset is None else offset,
@@ -94,6 +99,10 @@ class Projection:
                     from .schema import validate_record
                     validate_record(task)
                     write_new_json(self.artifact_directory/(task['artifact_id']+'.json'), task)
+                    if self.layout:
+                        self._flush_range()
+                        self.ranges.sync()
+                        self.layout.register(task, self.layout_indexes.pop(task['artifact_id']))
                     self.verified += 1
                     self.event('SEGMENT_CLOSED', task['close_reason'], task['utc_day'],
                                artifact_id=task['artifact_id'], offset=task['source_end'])
@@ -142,8 +151,10 @@ class Projection:
             self._close_active(True,'utc_day_or_time_generation')
             self.event('ROTATION','utc_day_or_time_generation',day,previous,offset=start)
         if self.active is None:
-            self.active = self.writer_factory(self.root,self.station,day,generation,self.owners,
-                                               self.artifact_directory,start)
+            arguments = (self.root,self.station,day,generation,self.owners,self.artifact_directory,start)
+            self.active = self.writer_factory(*arguments, **({'layout': self.layout} if self.layout else {}))
+            if self.layout:
+                self.layout_indexes[self.active.record['artifact_id']] = self.active.layout_index
             self.event('SEGMENT_OPENED','new_segment',day,artifact_id=self.active.record['artifact_id'],offset=start)
         destination = self.active.written
         self.active.append(original,frame,start+len(original))
@@ -151,6 +162,9 @@ class Projection:
         self._range(start,start+len(original),'FRAME',self.active.record['artifact_id'],destination)
 
     def _release_held(self, day):
+        # A stale delivery bridge shares this offset-only range with candidates.
+        # The resolver supplies a day only after RAWX confirmation; None is the
+        # explicit undated fallback for ambiguity or end of capture.
         if self.held is None:
             return
         start, end, generation = self.held
@@ -171,6 +185,10 @@ class Projection:
     def advance(self, budget=65536):
         if self.failed:
             return
+        if self.layout and not self.layout.ready:
+            self._prepare_naming(budget)
+            if not self.layout.ready:
+                return
         self._poll()
         remaining = min(budget,self.receipt_frontier-self.read_offset)
         while remaining > 0:
@@ -204,6 +222,31 @@ class Projection:
                 else:
                     self._route(start,original,frame,decision['day'],self.time.generation)
 
+    def _prepare_naming(self, budget):
+        # Scan a durable prefix with bounded memory. Normal projection then replays
+        # the same bytes from offset zero, preserving undated/control provenance.
+        with self.journal_path.open('rb', buffering=0) as handle:
+            handle.seek(self.naming_offset)
+            remaining = min(budget, self.receipt_frontier - self.naming_offset)
+            while remaining > 0:
+                data = handle.read(min(4096, remaining))
+                if not data:
+                    raise OSError('Missing naming prefix')
+                self.naming_offset += len(data)
+                remaining -= len(data)
+                for start, original, frame in self.naming_framer.feed(data):
+                    if frame is None:
+                        continue
+                    receipt = self.receipt_reader.at(start + len(original))
+                    candidate = self.naming_time.candidate
+                    decision = self.naming_time.update(frame, receipt['monotonic_ns'])
+                    if decision['release_day'] is not None and candidate is not None:
+                        self.layout.freeze(candidate['utc'])
+                        # ReceiptCursor is forward-only. Replay gets a fresh cursor.
+                        self.receipt_reader.close()
+                        self.receipt_reader = ReceiptCursor(self.receipts.path)
+                        return
+
     def checkpoint(self):
         if not self.failed:
             if self.active:
@@ -229,6 +272,13 @@ class Projection:
         error = None
         try:
             if not self.failed:
+                if self.layout and not self.layout.ready:
+                    while self.naming_offset < self.receipt_frontier and not self.layout.ready:
+                        self._prepare_naming(65536)
+                    if not self.layout.ready:
+                        self.layout.freeze()
+                        self.receipt_reader.close()
+                        self.receipt_reader = ReceiptCursor(self.receipts.path)
                 while self.read_offset < self.receipt_frontier:
                     self.advance()
                 self._release_held(None)

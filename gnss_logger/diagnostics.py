@@ -5,12 +5,14 @@ from collections import Counter
 from .device.ubx import UBXParser, ack, mon_ver, rawx, sfrbx, valget
 from .device.adapters import detect_adapter
 from .phase import PhaseTracker
+from .recording.cadence import Cadence, validate_rate
 
 
 class Diagnostics:
     def __init__(self, expected_hz=1.0):
         self.parser = UBXParser()
-        self.expected_hz = expected_hz
+        self.expected_hz = expected_hz = validate_rate(expected_hz)
+        self.cadence = Cadence(expected_hz)
         self.phase_tracker = PhaseTracker(expected_hz)
         self.bytes_received = 0
         self.messages = Counter()
@@ -79,6 +81,7 @@ class Diagnostics:
         self.lock_regressions = self.phase_tracker.counts["locktime_decrease"]
         self.rawx_count += 1
         current = epoch["week"] * 604800 + epoch["tow_s"]
+        self.cadence.update(current, reset=epoch["clock_reset"])
         if self.first_epoch is None:
             self.first_epoch = dict(week=epoch["week"], tow_s=epoch["tow_s"])
         self.last_rawx = {k: v for k, v in epoch.items() if k != "measurements"}
@@ -132,6 +135,7 @@ class Diagnostics:
             self.cno_max = cno if self.cno_max is None else max(self.cno_max, cno)
 
     def report(self):
+        observed_rate = self.cadence.snapshot()
         return dict(
             schema_version=1, bytes_received=self.bytes_received,
             phase_quality=self.phase_tracker.report(),
@@ -160,6 +164,11 @@ class Diagnostics:
                        messages=self.sfrbx_count, signals=dict(self.nav_signals),
                        ephemerides_completeness="not_checked"),
             timing=dict(expected_hz=self.expected_hz,
+                        observed_rate=observed_rate,
+                        rate_mismatch_warning=(
+                            "Observed receiver rate differs from expected_hz; expected-relative gaps are not proof of data loss"
+                            if observed_rate["rate_mismatch"] else None),
+                        gap_basis="expected_hz_not_loss_proof",
                         mean_interval_s=self.interval_sum / self.interval_count if self.interval_count else None,
                         min_interval_s=self.interval_min, max_interval_s=self.interval_max,
                         gap_events=self.gap_events, estimated_missing_epochs=self.missing_estimate,

@@ -1,10 +1,28 @@
 """Recording lifecycle adapters; the existing controller owns all recording I/O."""
 from copy import deepcopy
+from dataclasses import replace
 from threading import Event, Lock, Thread
 
 from ..recording.controller import RecordController
 from ..conversion.worker import SegmentWorker
 from ..session import write_new_json
+from .auto_resume import validate_auto_artifact
+
+
+# Keep protocol/type dispatch independent of the injectable worker factory.
+# Tests and adapters may replace SegmentWorker with a custom callable.
+_SEGMENT_WORKER_TYPE = SegmentWorker
+
+
+def _configure_layout_worker(settings, worker):
+    """Use readable conversion names for new-layout recordings, not legacy jobs.
+
+    Admission has not begun yet: the controller callback is attached below.
+    Custom worker protocols without a conversion request remain supported.
+    """
+    if getattr(settings, 'user_root', None) is not None and isinstance(worker, _SEGMENT_WORKER_TYPE):
+        worker.request = replace(worker.request, human_names=True, runs_root=settings.output)
+        worker.args = worker.request
 
 
 def run_recording(settings, *, controller=None, stop=None, convert_config=None,
@@ -17,12 +35,35 @@ def run_recording(settings, *, controller=None, stop=None, convert_config=None,
         worker = SegmentWorker(convert_config, receiver_model=settings.binding.model,
                                settings=conversion_settings)
     if worker is not None:
-        controller.on_segment = worker.submit
+        _configure_layout_worker(settings, worker)
+        if isinstance(worker, _SEGMENT_WORKER_TYPE):
+            def submit(artifact):
+                try:
+                    worker.configure_ledger(controller.directory / 'auto-ledger.jsonl',
+                                            validator=validate_auto_artifact)
+                    return worker.submit(artifact)
+                except (OSError, ValueError, KeyError, RuntimeError) as error:
+                    worker.record_admission_failure(str(error))
+                    return False
+            controller.on_segment = submit
+        else:
+            controller.on_segment = worker.submit
     try:
         report = controller.run(settings, stop) if runner is None else runner(controller,settings)[1]
     finally:
         if worker is not None:
-            conversion = worker.finish()
+            try:
+                conversion = worker.finish()
+            except (OSError, ValueError, RuntimeError) as error:
+                # Auto failure must not discard an already finalized recording
+                # report. Never hide a still-running owner or custom protocol
+                # failure: only the joined built-in worker has this contract.
+                if not isinstance(worker, _SEGMENT_WORKER_TYPE) or worker.thread.is_alive():
+                    raise
+                conversion = worker.snapshot()
+                conversion['statuses']['AUTO_FAILED'] = conversion['statuses'].get('AUTO_FAILED', 0) + 1
+                conversion['last_error'] = str(error.__cause__ or error)[:2048]
+                conversion['finalization_error'] = str(error)[:2048]
     if worker is not None:
         report['extensions']['gnss_logger.conversion'] = conversion
         if controller.directory is not None:
@@ -89,6 +130,15 @@ class RecordingHandle:
             if self._worker is not None:
                 return self._worker.cancel_current()
             return False
+
+    def request_auto_resume(self):
+        """Cheap signal only; the conversion worker scans durable work off UI."""
+        with self._lock:
+            if self._worker is not None and not self._done.is_set():
+                request = getattr(self._worker, 'request_resume', None)
+                if request is not None:
+                    return request()
+        return False
 
     def _run(self):
         try:

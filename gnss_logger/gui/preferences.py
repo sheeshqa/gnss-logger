@@ -32,7 +32,7 @@ def default_preferences(root=None, mock=False):
                 if mock else default_root())
     root = Path(root).resolve()
     return dict(schema_version=1, recording=dict(
-        output=str(root/'internal/runs'), daily_root=None,
+        output=str(root/'internal/runs'), daily_root=None, user_root=str(root/'data/recordings'),
         station='MOCK' if mock else 'GNSS', baud=115200, expected_hz=1.0,
         seconds=60.0, retention_policy='keep_all', auto_configured=False,
         auto_enabled=False), history=dict(recording_roots=[str(root/'internal/runs')],
@@ -67,8 +67,9 @@ def validate_preferences(values, defaults=None):
             base[key].update(deepcopy(value))
     rec = base['recording']
     _path(rec['output'])
-    if rec['daily_root'] is not None:
-        _path(rec['daily_root'])
+    for key in ('daily_root', 'user_root'):
+        if rec[key] is not None:
+            _path(rec[key])
     # Reuse the recording contract with a transient validation-only binding.
     # This value is never returned, persisted, or used for receiver admission.
     from ..recording.contracts import DeviceBinding
@@ -77,7 +78,8 @@ def validate_preferences(values, defaults=None):
         RecordSettings(Path(rec['output']), 'preferences-validation', binding,
                        rec['seconds'], rec['baud'], rec['expected_hz'], rec['station'],
                        rec['retention_policy'],
-                       Path(rec['daily_root']) if rec['daily_root'] is not None else None)
+                       Path(rec['daily_root']) if rec['daily_root'] is not None else None,
+                       user_root=Path(rec['user_root']) if rec['user_root'] is not None else None)
     except (TypeError, ValueError, OverflowError) as error:
         raise PreferencesError('Invalid recording preferences: '+str(error)) from error
     station_component(rec['station'])

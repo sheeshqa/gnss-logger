@@ -138,6 +138,7 @@ class MainWindow(QMainWindow):
             self.recording.auto_configured.toggled.connect(lambda: self._state(self.coordinator.view()))
             self.recording.auto_enabled.toggled.connect(self._auto_toggled)
             self.recording.cancel_auto.clicked.connect(self.coordinator.cancel_conversion)
+            self.recording.resume_auto.clicked.connect(self.coordinator.request_auto_resume)
             self.recording.auto_refresh_report.clicked.connect(self.coordinator.refresh_auto_report)
             self.recording.identify.clicked.connect(lambda: self.coordinator.identify(seconds=5))
             self.recording.diagnose.clicked.connect(lambda: self.coordinator.diagnose(seconds=10))

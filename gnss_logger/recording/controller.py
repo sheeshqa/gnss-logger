@@ -2,6 +2,7 @@
 from dataclasses import asdict
 from contextlib import ExitStack
 from datetime import datetime, timezone
+from pathlib import Path
 import hashlib
 import json
 import signal
@@ -46,6 +47,7 @@ class RecordController:
         self.received = self.read_calls = self.empty_reads = 0
         self.received_hash = hashlib.sha256()
         self.last_data = self.last_read = None
+        self.source_end_clock = None
         self.overrun = 0.0
         self.reader_errors = []
         self.errors = []
@@ -66,6 +68,7 @@ class RecordController:
         self.last_rawx_clock=self.last_sfrbx_clock=None
         self.d = None
         self.projection = None
+        self.layout = None
         self.on_segment = None
         self.projection_factory = projection_factory
         self.device_registry = device_registry
@@ -84,11 +87,16 @@ class RecordController:
         self.stop.set()
 
     def _base(self, kind):
-        if getattr(getattr(self, 'settings', None), 'daily_root', None) is not None:
+        if self._projection_root() is not None:
             return dict(schema_id='gnss_logger.stage2.'+kind, schema_version=2,
                         contract_version='stage2.3/v2',run_id=self.run_id,attempt_id=self.attempt_id)
         return dict(schema_id='gnss_logger.stage2.'+kind, schema_version=1,
                     contract_version=CONTRACT_VERSION, run_id=self.run_id, attempt_id=self.attempt_id)
+
+    def _projection_root(self):
+        settings = getattr(self, 'settings', None)
+        daily = getattr(settings, 'daily_root', None)
+        return (getattr(settings, 'user_root', None) or daily) if daily is not None else None
 
     def _error(self, component, error, storage=False, emit=True):
         self.error_count += 1
@@ -184,6 +192,10 @@ class RecordController:
                 self.reader_errors.append(('source',error))
             self.request_stop('source_error')
         finally:
+            # Freeze source liveness before close and owner-side queue drain.
+            # Those operations may be slow without implying receiver silence.
+            with self.lock:
+                self.source_end_clock = self.clock()
             if self.interrupted:
                 self.request_stop('keyboard_interrupt')
             if external.is_set():
@@ -197,7 +209,7 @@ class RecordController:
             self.queue.finish()
 
     def _process(self, chunk):
-        if self.storage_failed and (self.settings.daily_root is None or self.primary_write_failed):
+        if self.storage_failed and (self._projection_root() is None or self.primary_write_failed):
             return  # Counted as unarchived after the producer is joined.
         before = self.journal.written
         try:
@@ -233,9 +245,13 @@ class RecordController:
                 self._emit('IDENTITY_CHECKED','MON-VER',dict(identity_status=c['identity_status'],
                     observed_model=c['observed_model'],match_strength=c['match_strength']))
                 if self.matched and self.state == State.IDENTIFYING:
+                    if self.layout:
+                        self.layout.identify(c['observed_model'])
                     self._transition(State.RECORDING)
                 elif not self.matched:
                     self._error('identity',ValueError('MON-VER model does not match explicit binding'))
+            if self.layout and self.matched:
+                self.layout.observe(frames, chunk.monotonic_ns)
 
     def _sync(self):
         if self.storage_failed or not self.journal:
@@ -356,13 +372,13 @@ class RecordController:
         return result
 
     def _with_projection(self, record):
-        if getattr(getattr(self,'settings',None),'daily_root',None) is None:
+        if self._projection_root() is None:
             return
         if self.projection:
             record['projection'] = self.projection.snapshot()
         else:
             from .projection import empty_snapshot
-            record['projection'] = empty_snapshot(self.settings.daily_root,
+            record['projection'] = empty_snapshot(self._projection_root(),
                 self.directory, self.settings.expected_hz)
 
     def _project(self, action):
@@ -404,7 +420,7 @@ class RecordController:
             raise RuntimeError('Controller instances are single-use')
         self.settings,self.start,self.started = settings,self.clock(),self.utc_clock()
         self.d = Diagnostics(settings.expected_hz)
-        if settings.daily_root is not None:
+        if self._projection_root() is not None or settings.user_root is not None:
             from ..device.ubx import UBXParser
             self.d.parser = UBXParser(max_payload=65535)
         self._publish_snapshot(force=True,phase='STARTING')
@@ -435,13 +451,20 @@ class RecordController:
                 self._emit('CONNECTION_OPENED','explicit_port',dict(port=settings.initial_port))
                 self._transition(State.IDENTIFYING)
                 path=self.directory/'primary'/(self.connection_id+'_'+self.journal_id+'.ubx.part')
+                if settings.user_root is not None:
+                    from .layout import SessionLayout
+                    self.layout = SessionLayout(settings.user_root, self.directory, settings.station,
+                        dict(run_id=self.run_id, attempt_id=self.attempt_id,
+                             connection_id=self.connection_id, journal_id=self.journal_id), settings.expected_hz)
+                    path = self.layout.prepare_primary()
                 self.journal=self.journal_factory(path)
-                if settings.daily_root is not None:
+                if self._projection_root() is not None:
                     from .projection import Projection
-                    self.projection=(self.projection_factory or Projection)(self.directory,settings.daily_root,
+                    self.projection=(self.projection_factory or Projection)(self.directory,self._projection_root(),
                         settings.station,dict(run_id=self.run_id,attempt_id=self.attempt_id,
                         connection_id=self.connection_id,journal_id=self.journal_id),path,
                         settings.expected_hz,self._emit)
+                    self.projection.layout = self.layout
                     self.projection.on_segment = self.on_segment
                 deadline=None if settings.seconds is None else self.start+settings.seconds
                 thread=threading.Thread(target=self._producer,args=(deadline,external),name='gnss-single-reader',daemon=False)
@@ -492,10 +515,17 @@ class RecordController:
                 except Exception as error:self._error('source_close',error)
             if self.reason is None:self.reason='stop_requested'
             if self.connections:self.connections[0]['closed_utc']=self.utc_clock()
-            raw_age=None if self.last_rawx_clock is None else max(0,self.clock()-self.last_rawx_clock)
-            nav_age=None if self.last_sfrbx_clock is None else max(0,self.clock()-self.last_sfrbx_clock)
+            source_end = self.source_end_clock if self.source_end_clock is not None else self.clock()
+            raw_age=None if self.last_rawx_clock is None else max(0,source_end-self.last_rawx_clock)
+            nav_age=None if self.last_sfrbx_clock is None else max(0,source_end-self.last_sfrbx_clock)
+            observed = self.d.cadence.snapshot()
+            raw_threshold = max(5.0, 3 * observed['period_s']) if observed['confidence'] == 'HIGH' else 5.0
             self.d.liveness=dict(rawx_age_s=raw_age,sfrbx_age_s=nav_age,
-                rawx_stale=raw_age is not None and raw_age>max(5,3/settings.expected_hz),
+                age_basis='source_end_before_close_and_drain',
+                source_end_monotonic_s=source_end,
+                finalization_delay_s=max(0,self.clock()-source_end),
+                rawx_stale=raw_age is not None and raw_age>raw_threshold,
+                rawx_stale_threshold_s=raw_threshold, rawx_stale_threshold_basis='observed_cadence_or_bootstrap',
                 sfrbx_stale=nav_age is not None and nav_age>30,sfrbx_stale_threshold_s=30)
             if (self.d.liveness['rawx_stale'] or self.d.liveness['sfrbx_stale']) and not self.errors and self.reason!='keyboard_interrupt':
                 self._error('source_stale',TimeoutError('Observation stream was stale at stop; empty reads do not prove continuous data'))
@@ -516,6 +546,16 @@ class RecordController:
                 complete=not self.errors and self.matched and self.reason!='keyboard_interrupt'
                 closed=self.journal.close(self.reason if complete else 'partial:'+self.reason)
                 artifact=closed['artifact']
+                if self.layout:
+                    publication_artifact = dict(artifact, artifact_id=self.journal_id,
+                        kind='PRIMARY', source_ranges=[])
+                    try:
+                        self.layout.publish_primary(publication_artifact)
+                    except Exception as error:
+                        self._error('layout_primary', error, storage=True)
+                    finally:
+                        artifact['path'] = publication_artifact['path']
+                        self.journal.path = Path(publication_artifact['path'])
                 errors=[(f['component'],f['error']) for f in closed['failures']]
                 self.actual_fingerprint=closed['fingerprint']
                 self.artifacts=[dict(artifact,artifact_id=self.journal_id,connection_id=self.connection_id,
