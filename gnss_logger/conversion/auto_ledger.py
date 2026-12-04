@@ -1,7 +1,8 @@
 """Fsynced JSONL auto accounting, schema v1; streaming scans keep IDs off RAM.
 
 Each event has schema_version, run_id, attempt_id, artifact (the immutable
-path/ID/bytes/sha256/utc_day identity), state and optional outcome. Latest event
+path/ID/bytes/sha256/utc_day identity), state and outcome. Optional epoch_evidence
+extends schema v1 without relaxing its required fields. Latest event
 wins. accepted/processing are recoverable after a crash; disabled requires an
 explicit resume too. No converter output paths or commands are deserialized.
 """
@@ -11,6 +12,9 @@ from pathlib import Path
 import re
 import sqlite3
 import tempfile
+from copy import deepcopy
+
+from .epoch_accounting import validate as validate_epochs, empty_stats, account
 
 from ..recording.layout import _unaliased
 from ..recording.schema import validate_record
@@ -27,6 +31,7 @@ class AutoLedger:
         self.run_id = self.directory.parent.parent.name
         self.attempt_id = self.directory.name
         self._counts = dict.fromkeys(sorted(self.STATES), 0)
+        self._stats = empty_stats()
         if (self.path.name != 'auto-ledger.jsonl' or not self.directory.is_dir()
                 or self.directory.parent.name != 'attempts'
                 or any(re.fullmatch('[a-f0-9]{32}', v) is None
@@ -49,6 +54,7 @@ class AutoLedger:
             if self.path.exists():
                 for row in self.current():
                     self._counts[row['state']] += 1
+                    account(self._stats, row, 1)
             else:
                 with self.path.open('x', encoding='utf-8') as stream:
                     stream.flush()
@@ -78,13 +84,16 @@ class AutoLedger:
                     raise ValueError('Malformed or truncated auto ledger')
                 row = json.loads(line)
                 if (not isinstance(row, dict)
-                        or set(row) != {'schema_version', 'run_id', 'attempt_id', 'artifact', 'state', 'outcome'}
+                        or set(row) not in ({'schema_version', 'run_id', 'attempt_id', 'artifact', 'state', 'outcome'},
+                            {'schema_version', 'run_id', 'attempt_id', 'artifact', 'state', 'outcome', 'epoch_evidence'})
                         or type(row['schema_version']) is not int or row['schema_version'] != 1
                         or row['run_id'] != self.run_id or row['attempt_id'] != self.attempt_id
                         or not isinstance(row['state'], str) or row['state'] not in self.STATES
                         or (row['outcome'] is not None and not isinstance(row['outcome'], str))):
                     raise ValueError('Invalid auto ledger event')
                 self.identity(row['artifact'])
+                if 'epoch_evidence' in row:
+                    validate_epochs(row['epoch_evidence'])
                 yield row
 
     def identity(self, artifact):
@@ -152,13 +161,19 @@ class AutoLedger:
             finally:
                 connection.close()
 
-    def append(self, artifact, state, outcome=None):
+    def append(self, artifact, state, outcome=None, *, epoch_evidence=None):
         self.identity(artifact)
         previous = self.latest(artifact['artifact_id'])
         if previous is not None and previous['artifact'] != artifact:
             raise ValueError('Conflicting auto artifact identity')
         row = dict(schema_version=1, run_id=self.run_id, attempt_id=self.attempt_id,
                    artifact=artifact, state=state, outcome=outcome)
+        if epoch_evidence is not None:
+            row['epoch_evidence'] = dict(validate_epochs(epoch_evidence))
+        elif previous is not None and 'epoch_evidence' in previous:
+            row['epoch_evidence'] = previous['epoch_evidence']
+        if outcome is not None and not isinstance(outcome, str):
+            raise ValueError('Invalid ledger outcome')
         if state not in self.STATES:
             raise ValueError('Invalid ledger state')
         _unaliased(self.path)
@@ -168,7 +183,13 @@ class AutoLedger:
             os.fsync(stream.fileno())
         if previous is not None:
             self._counts[previous['state']] -= 1
+            account(self._stats, previous, -1)
         self._counts[state] += 1
+        account(self._stats, row, 1)
 
     def counts(self):
         return dict(self._counts)
+
+    def stats(self):
+        """Constant-size detached totals over latest durable artifact events."""
+        return deepcopy(self._stats)

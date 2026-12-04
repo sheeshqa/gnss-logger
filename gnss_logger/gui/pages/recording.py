@@ -160,6 +160,8 @@ class RecordingPage(QWidget):
         auto_layout = QVBoxLayout(self.auto_box)
         self.auto_configured = QCheckBox(self.tr('Подготовить Auto по текущему профилю страницы «Конвертация» (до Start)'))
         self.auto_enabled = QCheckBox(self.tr('Auto On — принимать новые завершённые сегменты'))
+        self.auto_reset_obs_without_nav = QCheckBox(self.tr(
+            'Auto: разрешить OBS без NAV только после reset (OBS_ONLY, неполный результат)'))
         self.cancel_auto = QPushButton(self.tr('Cancel current auto — отменить только текущее задание'))
         self.resume_auto = QPushButton(self.tr('Возобновить отложенные Auto (до 32 за запрос)'))
         self.resume_auto.setObjectName('resume_auto')
@@ -170,6 +172,9 @@ class RecordingPage(QWidget):
         self.auto_status = QLabel(self.tr('Auto не настроен. Нужны профиль и суточная проекция.'))
         self.auto_status.setWordWrap(True)
         self.auto_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.auto_accounting = QLabel()
+        self.auto_accounting.setWordWrap(True)
+        self.auto_accounting.setTextFormat(Qt.TextFormat.PlainText)
         self.auto_details = QLabel()
         self.auto_details.setWordWrap(True)
         self.auto_details.setTextFormat(Qt.TextFormat.PlainText)
@@ -178,9 +183,11 @@ class RecordingPage(QWidget):
         self.auto_open_report.setEnabled(False)
         self._auto_report = None
         self.auto_open_report.clicked.connect(self._open_auto_report)
-        for widget in (self.auto_configured, self.auto_enabled, self.cancel_auto, self.auto_status):
+        for widget in (self.auto_configured, self.auto_enabled, self.auto_reset_obs_without_nav,
+                       self.cancel_auto, self.auto_status):
             auto_layout.addWidget(widget)
         auto_layout.addWidget(self.auto_details)
+        auto_layout.addWidget(self.auto_accounting)
         auto_layout.addWidget(self.resume_auto)
         auto_layout.addWidget(self.auto_resume_status)
         auto_layout.addWidget(self.auto_open_report)
@@ -279,6 +286,7 @@ class RecordingPage(QWidget):
                                     and state['phase'] not in ('STOPPING', 'FINALIZING', 'FINISHED', 'FAILED'))
         self.phase.setText(self.tr('Этап: {phase}').format(phase=state['phase']))
         self.auto_configured.setEnabled(idle)
+        self.auto_reset_obs_without_nav.setEnabled(idle)
         active = state.get('recording_active', False)
         capable = state.get('auto_capable', False) if active else self.auto_configured.isChecked()
         self.auto_enabled.setEnabled(not state['closing'] and capable)
@@ -287,6 +295,19 @@ class RecordingPage(QWidget):
             self.auto_enabled.setChecked(state.get('auto_enabled', False))
             self.auto_enabled.blockSignals(False)
         automatic = state.get('auto_conversion') or {}
+        stats = automatic.get('ledger_stats') or {}
+        epochs = stats.get('epochs') or {}
+        self.auto_accounting.setText(self.tr(
+            'Auto policy: {policy}\nНакопленные эпохи: source RAWX={rawx}; '
+            'validated OBS={validated}; published OBS={published}\n{completeness}').format(
+                policy=json.dumps(automatic.get('policy') or {
+                    'auto_reset_obs_without_nav': self.auto_reset_obs_without_nav.isChecked()},
+                    ensure_ascii=False),
+                rawx=epochs.get('rawx_epochs', '—'),
+                validated=epochs.get('validated_obs_epochs', '—'),
+                published=epochs.get('published_obs_epochs', '—'),
+                completeness=self.tr('OBS_ONLY — неполный результат')
+                    if automatic.get('obs_only_incomplete') else ''))
         self.resume_auto.setEnabled(bool(state.get('can_resume_auto')) and active
                                     and capable and state.get('auto_enabled', False)
                                     and not state['closing'])
@@ -305,6 +326,7 @@ class RecordingPage(QWidget):
         self.cancel_auto.setEnabled(active and capable and bool(automatic.get('active')))
         self.auto_status.setText(self.tr('Auto: ') + json.dumps(automatic or {
             'configured': capable, 'enabled': state.get('auto_enabled') if active else self.auto_enabled.isChecked(),
+            'auto_reset_obs_without_nav': self.auto_reset_obs_without_nav.isChecked(),
             'note': 'Off не отменяет принятую очередь; Cancel не останавливает UBX'}, ensure_ascii=False, default=str))
         self.devices.blockSignals(True)
         self.devices.setCurrentIndex(self.devices.findData(state['selected_device']))
@@ -333,7 +355,10 @@ class RecordingPage(QWidget):
 
     def render_auto_result(self, view):
         report = view.get('conversion') or {}
+        incomplete = (report.get('status') == 'OBS_ONLY' or
+                      any(row.get('status') == 'OBS_ONLY' for row in view.get('segments', [])))
         self.auto_details.setText(self.tr('Последний результат Auto: ') + json.dumps(dict(
+            completeness='OBS_ONLY — неполный результат' if incomplete else report.get('status'),
             status=report.get('status'), exit_code=view.get('exit_code'),
             published_files=view.get('published_files'),
             segments=[{key: row.get(key) for key in ('status', 'warnings', 'errors', 'skip_reason')}

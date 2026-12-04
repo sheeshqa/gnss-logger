@@ -16,6 +16,12 @@ def identity(settings, segment, engine):
                 interval_s=settings.interval_s)
     if settings.allow_obs_without_nav:
         key['allow_obs_without_nav']=True
+    policy=segment.get('reset_policy',{})
+    if policy.get('applied'):
+        key['reset_policy']=policy['policy']
+        evidence=policy['evidence']
+        key['reset_source']={k:evidence[k] for k in ('run_id','attempt_id','artifact_id',
+            'connection_id','journal_id','source_start','source_end','rawx_gps_epoch_sha256')}
     return key
 
 
@@ -78,6 +84,9 @@ def commit(work, receipt, key, segment):
         'SUCCESS_WITH_WARNINGS' if segment['warnings'] else 'SUCCESS')
     value = {**segment, 'schema_id':'gnss_logger.conversion.result','schema_version':1,
              'identity':key,'published_outputs':segment['outputs'], 'status':status}
+    if 'epoch_counts' in segment:
+        value['epoch_counts']={**segment['epoch_counts'],
+            'published_obs':segment['validation'].get('obs',{}).get('epochs',0) if 'obs' in segment['outputs'] else 0}
     for kind in segment['outputs']:
         with (work/('output.'+kind)).open('rb+') as output:
             os.fsync(output.fileno())
@@ -94,3 +103,5 @@ def commit(work, receipt, key, segment):
             path.unlink()
         raise
     segment.update(status=status, published_outputs=segment['outputs'].copy(), result_path=str(receipt))
+    if 'epoch_counts' in value:
+        segment['epoch_counts']=value['epoch_counts']

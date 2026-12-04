@@ -46,8 +46,11 @@ def validate_auto_artifact(artifact, ledger_path):
     return True
 
 
-def resume_auto(attempt, *, config=None, settings=None, limit=32, execute_call=None):
+def resume_auto(attempt, *, config=None, settings=None, limit=32, execute_call=None,
+                auto_reset_obs_without_nav=False):
     """Admit at most limit recoverable artifacts; Off/On never calls this API."""
+    if type(auto_reset_obs_without_nav) is not bool:
+        raise ValueError('auto_reset_obs_without_nav must be boolean')
     if type(limit) is not int or not 1 <= limit <= 32:
         raise ValueError('Auto resume limit must be an integer from 1 to 32')
     directory = _unaliased(Path(attempt))
@@ -62,7 +65,8 @@ def resume_auto(attempt, *, config=None, settings=None, limit=32, execute_call=N
     profile = replace(settings if settings is not None else load(config),
                       runs_root=directory.parent.parent.parent)
     worker = SegmentWorker(config, receiver_model=manifest['binding']['model'],
-                           settings=profile, execute_call=execute_call)
+                           settings=profile, execute_call=execute_call,
+                           **({'auto_reset_obs_without_nav': True} if auto_reset_obs_without_nav else {}))
     try:
         worker.configure_ledger(ledger_path, validator=validate_auto_artifact)
         admission = worker.resume_deferred(limit=limit)

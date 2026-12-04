@@ -16,9 +16,13 @@ class ReceiverBackend:
     def diagnose(self, request):
         return api.diagnose(request)
 
-    def create_recording(self, settings, *, conversion_settings=None):
-        return (api.RecordingHandle(settings, conversion_settings=conversion_settings)
-                if conversion_settings is not None else api.RecordingHandle(settings))
+    def create_recording(self, settings, *, conversion_settings=None, auto_reset_obs_without_nav=False):
+        options = {}
+        if conversion_settings is not None:
+            options['conversion_settings'] = conversion_settings
+        if auto_reset_obs_without_nav:
+            options['auto_reset_obs_without_nav'] = True
+        return api.RecordingHandle(settings, **options)
 
 
 class MockReceiverBackend(ReceiverBackend):
@@ -61,7 +65,7 @@ class MockReceiverBackend(ReceiverBackend):
                             opener=lambda *args, **kwargs: Connection(),
                             source_factory=lambda connection: source, clock=source.monotonic)
 
-    def create_recording(self, settings, *, conversion_settings=None):
+    def create_recording(self, settings, *, conversion_settings=None, auto_reset_obs_without_nav=False):
         from ..recording.controller import RecordController
         if not settings.station.startswith('MOCK'):
             raise ValueError('Synthetic recording station must start with MOCK')
@@ -74,8 +78,9 @@ class MockReceiverBackend(ReceiverBackend):
             reader_factory=lambda value, connection: MockReader(value, connection,
                                                                self.scenario, self.interval),
             device_registry=self.registry)
+        options = {'auto_reset_obs_without_nav': True} if auto_reset_obs_without_nav else {}
         return api.RecordingHandle(settings, controller=controller, conversion_settings=conversion_settings,
-                                   worker_factory=getattr(self, 'conversion_worker_factory', None))
+                                   worker_factory=getattr(self, 'conversion_worker_factory', None), **options)
 
 
 class MockReader:

@@ -33,7 +33,8 @@ class SettingsPageTests(unittest.TestCase):
             'recording': {'output': str(root / 'runs'), 'daily_root': None,
                           'station': 'GNSS', 'baud': 115200, 'expected_hz': 1.0,
                           'seconds': 60.0, 'retention_policy': 'keep_all',
-                          'auto_configured': False, 'auto_enabled': False},
+                          'auto_configured': False, 'auto_enabled': False,
+                          'auto_reset_obs_without_nav': False},
             'history': {'recording_roots': [str(root / 'runs')],
                         'conversion_roots': [str(root / 'rinex')], 'stage1_roots': []},
             'interface': {'polling_ms': 500, 'page': 2,
@@ -89,7 +90,7 @@ class SettingsPageTests(unittest.TestCase):
         self.assertEqual(result['recording'], dict(
             output='C:/Новые записи', daily_root='C:/Суточные данные', station='TEST',
             baud=230400, expected_hz=2.5, seconds=12.5, retention_policy='keep_all',
-            auto_configured=True, auto_enabled=True))
+            auto_configured=True, auto_enabled=True, auto_reset_obs_without_nav=False))
         self.assertEqual(result['conversion']['config_path'], 'C:/Профили GNSS/local.toml')
 
     def test_until_stop_and_optional_paths(self):

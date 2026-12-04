@@ -26,14 +26,23 @@ def _configure_layout_worker(settings, worker):
 
 
 def run_recording(settings, *, controller=None, stop=None, convert_config=None,
-                  conversion_settings=None, worker=None, runner=None):
+                  conversion_settings=None, worker=None, runner=None,
+                  auto_reset_obs_without_nav=False):
     """Blocking structured service. runner is an optional external CLI boundary."""
+    if type(auto_reset_obs_without_nav) is not bool:
+        raise ValueError('auto_reset_obs_without_nav must be boolean')
+    if auto_reset_obs_without_nav and worker is None and convert_config is None and conversion_settings is None:
+        raise ValueError('Auto reset OBS policy requires automatic conversion configuration')
     controller = controller if controller is not None else RecordController()
     if (convert_config is not None or conversion_settings is not None or worker is not None) and settings.daily_root is None:
         raise ValueError('Automatic conversion requires daily_root')
     if worker is None and (convert_config is not None or conversion_settings is not None):
         worker = SegmentWorker(convert_config, receiver_model=settings.binding.model,
-                               settings=conversion_settings)
+                               settings=conversion_settings,
+                               **({'auto_reset_obs_without_nav': True} if auto_reset_obs_without_nav else {}))
+    elif auto_reset_obs_without_nav and not (
+            isinstance(worker, _SEGMENT_WORKER_TYPE) and worker.auto_reset_obs_without_nav):
+        raise ValueError('Supplied worker must explicitly enable the Auto reset OBS policy')
     if worker is not None:
         _configure_layout_worker(settings, worker)
         if isinstance(worker, _SEGMENT_WORKER_TYPE):
@@ -79,13 +88,19 @@ def run_recording(settings, *, controller=None, stop=None, convert_config=None,
 
 class RecordingHandle:
     """Single-use asynchronous owner. Stop is a request; result marks completion."""
-    def __init__(self, settings, *, controller=None, convert_config=None, conversion_settings=None, worker_factory=None):
+    def __init__(self, settings, *, controller=None, convert_config=None, conversion_settings=None, worker_factory=None,
+                 auto_reset_obs_without_nav=False):
+        if type(auto_reset_obs_without_nav) is not bool:
+            raise ValueError('auto_reset_obs_without_nav must be boolean')
+        if auto_reset_obs_without_nav and convert_config is None and conversion_settings is None:
+            raise ValueError('Auto reset OBS policy requires automatic conversion configuration')
         if (convert_config is not None or conversion_settings is not None) and settings.daily_root is None:
             raise ValueError('Automatic conversion requires daily_root')
         self.settings = settings
         self.controller = controller if controller is not None else RecordController()
         self.convert_config = convert_config
         self.conversion_settings = conversion_settings
+        self.auto_reset_obs_without_nav = auto_reset_obs_without_nav
         self._worker_factory = worker_factory
         self._stop = Event()
         self._done = Event()
@@ -145,7 +160,8 @@ class RecordingHandle:
             with self._lock:
                 if self.convert_config is not None or self.conversion_settings is not None:
                     self._worker = (self._worker_factory or SegmentWorker)(self.convert_config, receiver_model=self.settings.binding.model,
-                                                 settings=self.conversion_settings)
+                        settings=self.conversion_settings,
+                        **({'auto_reset_obs_without_nav': True} if self.auto_reset_obs_without_nav else {}))
                     self._worker.set_enabled(self._auto_enabled)
             report = run_recording(self.settings, controller=self.controller,
                                    stop=self._stop, worker=self._worker)

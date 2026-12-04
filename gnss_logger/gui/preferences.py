@@ -35,7 +35,7 @@ def default_preferences(root=None, mock=False):
         output=str(root/'internal/runs'), daily_root=None, user_root=str(root/'data/recordings'),
         station='MOCK' if mock else 'GNSS', baud=115200, expected_hz=1.0,
         seconds=60.0, retention_policy='keep_all', auto_configured=False,
-        auto_enabled=False), history=dict(recording_roots=[str(root/'internal/runs')],
+        auto_enabled=False, auto_reset_obs_without_nav=False), history=dict(recording_roots=[str(root/'internal/runs')],
         conversion_roots=[str(root/'data/rinex')], stage1_roots=[]),
         interface=dict(polling_ms=250, geometry=None, page=0),
         conversion=dict(config_path=None))
@@ -83,7 +83,7 @@ def validate_preferences(values, defaults=None):
     except (TypeError, ValueError, OverflowError) as error:
         raise PreferencesError('Invalid recording preferences: '+str(error)) from error
     station_component(rec['station'])
-    for key in ('auto_configured', 'auto_enabled'):
+    for key in ('auto_configured', 'auto_enabled', 'auto_reset_obs_without_nav'):
         if type(rec[key]) is not bool:
             raise PreferencesError(key+' must be boolean')
     if rec['auto_enabled'] and not rec['auto_configured']:

@@ -27,6 +27,8 @@ def add_commands(sub, positive):
     resume.add_argument('--config', type=Path, help='Conversion TOML, never modified')
     resume.add_argument('--limit', type=int, default=32, help='Maximum admissions in this call, 1..32')
     resume.add_argument('--json', type=Path, help='Optional new report file; never overwritten')
+    resume.add_argument('--auto-reset-obs-without-nav', action='store_true',
+                        help='Explicit Auto policy: publish validated reset-only OBS if NAV is absent')
     description = "Stage 2.1 contracts only. NOT IMPLEMENTED: no hardware access or file operations."
     record = sub.add_parser("record", help="Read-only primary recording with optional UTC daily projection", description="Stage 2.3: primary journal; opt-in daily rotation; no reconnect/recovery")
     record.add_argument("--output", type=Path, required=True)
@@ -34,6 +36,8 @@ def add_commands(sub, positive):
     record.add_argument('--daily-root', type=Path, help='Opt-in UTC daily/undated projection; primary stays in --output')
     record.add_argument('--convert-config', type=Path,
                         help='Convert verified closed daily segments in the background using this TOML')
+    record.add_argument('--auto-reset-obs-without-nav', action='store_true',
+                        help='Explicit Auto reset-only OBS policy; requires --convert-config')
     record.add_argument("--port", required=True, help="Initial port hint, never receiver identity")
     record.add_argument("--model", required=True, choices=("ZED-F9P", "ZED-X20P"))
     record.add_argument("--vid", type=usb_id, required=True)
@@ -66,12 +70,15 @@ def preview(args, parser):
         from ..application.auto_resume import resume_auto
         from ..session import write_new_json
         try:
-            report = resume_auto(args.attempt, config=args.config, limit=args.limit)
+            report = resume_auto(args.attempt, config=args.config, limit=args.limit,
+                **({'auto_reset_obs_without_nav': True} if args.auto_reset_obs_without_nav else {}))
             states = report['conversion'].get('ledger_counts', {})
             statuses = report['conversion'].get('statuses', {})
             failed = any(count for status, count in statuses.items()
-                         if status not in ('SUCCESS', 'SUCCESS_WITH_WARNINGS', 'SKIPPED', 'ALREADY_CONVERTED'))
-            code = 1 if failed else (3 if any(states.get(key, 0) for key in ('deferred', 'disabled', 'accepted', 'processing')) else 0)
+                         if status not in ('SUCCESS', 'SUCCESS_WITH_WARNINGS', 'SKIPPED', 'ALREADY_CONVERTED',
+                                           'OBS_ONLY_INCOMPLETE_NAVIGATION'))
+            code = 1 if failed else (3 if statuses.get('OBS_ONLY_INCOMPLETE_NAVIGATION', 0)
+                or any(states.get(key, 0) for key in ('deferred', 'disabled', 'accepted', 'processing')) else 0)
             report['exit_code'] = code
             if args.json is not None:
                 write_new_json(args.json, report)
@@ -94,9 +101,12 @@ def preview(args, parser):
                                     identity_timeout=args.identity_timeout)
         if args.convert_config is not None and settings.daily_root is None:
             parser.error('--convert-config requires --daily-root')
+        if args.auto_reset_obs_without_nav and args.convert_config is None:
+            parser.error('--auto-reset-obs-without-nav requires --convert-config')
         from ..application.recording import run_recording
         report=run_recording(settings,controller=controller,convert_config=args.convert_config,
-                             runner=run_with_signals)
+                             runner=run_with_signals,
+                             auto_reset_obs_without_nav=args.auto_reset_obs_without_nav)
         code=report['extensions']['gnss_logger.recording']['exit_code']
         print(json.dumps(report,ensure_ascii=False,allow_nan=False,indent=2))
         return code

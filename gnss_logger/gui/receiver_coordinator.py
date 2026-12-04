@@ -37,6 +37,7 @@ class ReceiverCoordinator(QObject):
         self._monitor_error = False
         self._auto_settings = None
         self._auto_enabled = False
+        self._auto_reset_obs_without_nav = False
         self._auto_capable = False
         self._auto_snapshot = None
         self._auto_resume_feedback = None
@@ -89,12 +90,15 @@ class ReceiverCoordinator(QObject):
         self._notify()
         return accepted
 
-    def configure_auto(self, settings=None, enabled=False):
+    def configure_auto(self, settings=None, enabled=False, *, auto_reset_obs_without_nav=False):
+        if type(auto_reset_obs_without_nav) is not bool:
+            raise ValueError('auto_reset_obs_without_nav must be boolean')
         if self.busy or self.closing:
             return False
         if enabled and settings is None:
             raise ValueError('Перед Auto On выберите профиль конвертации')
         self._auto_settings, self._auto_enabled = settings, bool(enabled)
+        self._auto_reset_obs_without_nav = auto_reset_obs_without_nav
         self._notify()
         return True
 
@@ -301,8 +305,12 @@ class ReceiverCoordinator(QObject):
             if any(path is not None and not path.is_absolute()
                    for path in (settings.output, settings.daily_root, settings.user_root)):
                 raise ValueError('Recording directories must be absolute paths')
-            handle = (self.provider.create_recording(settings, conversion_settings=self._auto_settings)
-                      if self._auto_settings is not None else self.provider.create_recording(settings))
+            options = {}
+            if self._auto_settings is not None:
+                options['conversion_settings'] = self._auto_settings
+            if self._auto_reset_obs_without_nav:
+                options['auto_reset_obs_without_nav'] = True
+            handle = self.provider.create_recording(settings, **options)
             self._auto_capable = self._auto_settings is not None
             self._auto_snapshot = None
             self._auto_resume_feedback = None

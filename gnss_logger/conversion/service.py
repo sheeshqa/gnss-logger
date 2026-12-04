@@ -31,13 +31,14 @@ class ConversionRequest:
     allow_obs_without_nav: bool = False
     human_names: bool = False
     runs_root: Optional[Path] = None
+    auto_reset_obs_without_nav: bool = False
 
     def __post_init__(self):
         for name in ('config', 'output', 'input', 'runs_root'):
             value = getattr(self, name)
             if value is not None and not isinstance(value, Path):
                 raise ValueError(name+' must be a Path or None')
-        for name in ('dry_run', 'allow_obs_without_nav', 'human_names'):
+        for name in ('dry_run', 'allow_obs_without_nav', 'human_names', 'auto_reset_obs_without_nav'):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(name+' must be boolean')
 
@@ -73,6 +74,10 @@ def execute(request, sources=None, settings=None, cancel=None, progress=None, *,
             if not (settings.obs and settings.nav):
                 raise ValueError('--allow-obs-without-nav requires OBS and NAV enabled')
             settings=replace(settings,allow_obs_without_nav=True)
+        if request.auto_reset_obs_without_nav:
+            # Auto permission is decided independently for each immutable source.
+            settings=replace(settings,allow_obs_without_nav=False)
+            report['auto_reset_obs_without_nav']=True
         root=(request.output or settings.output_root).resolve()/('conversion-'+operation)
         output_base=root.parent
         report['output_directory']=str(root)
@@ -91,7 +96,8 @@ def execute(request, sources=None, settings=None, cancel=None, progress=None, *,
             report['settings']['output_root']=str(root)
         report['selected_inputs']=[str(source.path) for source in sources]
         report['segments']=[dict(source={**asdict(source),'path':str(source.path)},
-                                 status='NOT_RUN',validation={},warnings=[],errors=[])
+                                 status='NOT_RUN',validation={},warnings=[],errors=[],
+                                 epoch_counts=dict(rawx=None,validated_obs=0,published_obs=0))
                             for source in sources]
         if request.dry_run:
             probe(settings,report['converter'], **({'cancel':cancel} if cancel is not None else {}),
@@ -110,6 +116,7 @@ def execute(request, sources=None, settings=None, cancel=None, progress=None, *,
                 segment.update(stage_report(settings,source,segment_root,report['converter'].get('options')))
                 convert(settings,source,segment,request.dry_run,report['converter'],
                         **({'cancel':cancel} if cancel is not None else {}),
+                        **({'auto_reset_obs_without_nav':True} if request.auto_reset_obs_without_nav else {}),
                         **({'invoke_call':invoke_call} if invoke_call is not None else {}))
             except HANDLED as error:
                 segment['status']='FAILED'

@@ -316,7 +316,8 @@ class MainWindow(QMainWindow):
                     self.conversion_backend.scenario = self.conversion.scenario.currentData()
                 if not settings.executable.is_file():
                     raise ValueError(self.tr('Для Auto нужен существующий convbin'))
-                self.coordinator.configure_auto(settings, self.recording.auto_enabled.isChecked())
+                self.coordinator.configure_auto(settings, self.recording.auto_enabled.isChecked(),
+                    auto_reset_obs_without_nav=self.recording.auto_reset_obs_without_nav.isChecked())
             else:
                 self.coordinator.configure_auto()
             self.result_received = False
@@ -366,6 +367,7 @@ class MainWindow(QMainWindow):
         self._update_status(state)
         if self.operational:
             self.settings_bridge.apply_recording_if_idle()
+            self.settings.auto_reset_obs_without_nav.setEnabled(not state['busy'] and not state['closing'])
             self.settings.polling.setEnabled(not state['busy'] and not state['closing'])
             return
         self.settings.polling.setEnabled(not state['busy'] and not state['closing'])

@@ -1,6 +1,6 @@
 """Run an external convbin on an isolated snapshot and publish validated files."""
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 import hashlib
 import os
@@ -18,6 +18,7 @@ from .config import COMBINED, GNSS, GROUPS, MASKS, SIGNALS
 from .rinex import observations, navigation
 from .results import OBS_ONLY, commit, existing, identity, legacy
 from .naming import output_stem
+from .reset_policy import evaluate, epoch_digest_update, rawx_ticks, stable_evidence, verify_obs
 
 
 def check_cancel(cancel):
@@ -129,6 +130,8 @@ def snapshot(source, target):
     signals=Counter()
     nav=Counter()
     epochs=0
+    reset_epochs=usable_time_epochs=usable_measurement_epochs=0
+    epoch_digest=hashlib.sha256()
     opaque=0
     invalid=0
     with source.path.open('rb') as incoming, target.open('xb') as outgoing:
@@ -143,6 +146,12 @@ def snapshot(source, target):
                     try:
                         epoch=rawx(frame[2])
                         epochs+=1
+                        reset_epochs+=int(epoch['clock_reset'])
+                        usable_time_epochs+=int(epoch['leap_seconds_valid']
+                            and 1024 <= epoch['week'] <= 8191 and -64 <= epoch['leap_seconds'] <= 64)
+                        usable_measurement_epochs+=int(any(m['code_valid'] or m['phase_valid']
+                                                          for m in epoch['measurements']))
+                        epoch_digest_update(epoch_digest,rawx_ticks(epoch))
                         for m in epoch['measurements']:
                             if m['code_valid'] or m['phase_valid']:
                                 signals[(m['gnss_id'],m['sig_id'])]+=1
@@ -158,6 +167,9 @@ def snapshot(source, target):
     if not size or (source.size is not None and (size!=source.size or sha!=source.sha256)):
         raise ValueError('Source differs from completed artifact fingerprint')
     return dict(bytes=size,sha256=sha,rawx_epochs=epochs,opaque_bytes=opaque,
+                rawx_clock_reset_epochs=reset_epochs,rawx_usable_time_epochs=usable_time_epochs,
+                rawx_usable_measurement_epochs=usable_measurement_epochs,
+                rawx_gps_epoch_sha256=epoch_digest.hexdigest(),
                 tail_bytes=len(framer.tail()[1]),decode_errors=invalid,
                 rawx_signals={f'{g}:{s}':n for (g,s),n in signals.items()},
                 sfrbx_systems={GNSS[g]:n for g,n in nav.items() if g in GNSS})
@@ -169,11 +181,18 @@ def stage_report(settings, source, root, options):
     work=root/('.convbin-'+uuid.uuid4().hex)
     return dict(source={**asdict(source),'path':str(source.path)},outputs=outputs,
                 cwd=str(work),args=command(settings,source,options) if options is not None else [],
-                validation={},published_outputs={},warnings=[],errors=[])
+                validation={},published_outputs={},warnings=[],errors=[],
+                epoch_counts=dict(rawx=None,validated_obs=0,published_obs=0))
 
 
-def convert(settings, source, report, dry_run, engine, cancel=None, *, invoke_call=None):
+def convert(settings, source, report, dry_run, engine, cancel=None, *, invoke_call=None,
+            auto_reset_obs_without_nav=False):
     check_cancel(cancel)
+    report.setdefault('epoch_counts',dict(rawx=None,validated_obs=0,published_obs=0))
+    if auto_reset_obs_without_nav:
+        settings=replace(settings,allow_obs_without_nav=False)
+        report['reset_policy']=dict(policy='auto-reset-only/v1',applied=False,
+                                    reason='not_scanned',evidence={})
     work=Path(report['cwd'])
     outputs={key:Path(value) for key,value in report['outputs'].items()}
     report['status']='FAILED'
@@ -189,6 +208,25 @@ def convert(settings, source, report, dry_run, engine, cancel=None, *, invoke_ca
             raise ValueError('Source differs from completed artifact fingerprint')
         report['source'].update(fingerprint)
     if occupied:
+        if auto_reset_obs_without_nav and not dry_run:
+            with tempfile.TemporaryDirectory(prefix='gnss-reset-proof-',dir=work.parent) as folder:
+                scan=snapshot(source,Path(folder)/'input.ubx')
+                report['source'].update(scan)
+                report['epoch_counts']['rawx']=scan['rawx_epochs']
+                if scan['opaque_bytes'] or scan['tail_bytes'] or scan['decode_errors']:
+                    raise ValueError('UBX contains opaque, incomplete or undecodable data')
+                report['reset_policy']=evaluate(settings,source,scan,cancel)
+                if report['reset_policy']['applied']:
+                    settings=replace(settings,allow_obs_without_nav=True)
+        check_cancel(cancel)
+        if not engine:
+            try:
+                probe(settings,engine, **({'cancel':cancel} if cancel is not None else {}),
+                      **({'invoke_call':invoke_call} if invoke_call is not None else {}))
+            except BaseException:
+                engine.clear()
+                raise
+        report['args']=command(settings,source,engine['options'])
         key=identity(settings,report,engine)
         prior=existing(receipt,key,report['outputs'])
         result_path=str(receipt)
@@ -198,11 +236,21 @@ def convert(settings, source, report, dry_run, engine, cancel=None, *, invoke_ca
             report['status']='CONFLICT'
             report['errors'].append('Existing output without a matching verified conversion result')
         else:
+            if auto_reset_obs_without_nav and report['reset_policy']['applied'] and prior['status']==OBS_ONLY:
+                verify_obs(Path(prior['published_outputs']['obs']),prior['validation']['obs'],scan)
+            check_cancel(cancel)
             report.update(status=OBS_ONLY if prior['status']==OBS_ONLY else 'ALREADY_CONVERTED',result_path=result_path,
                           outputs=prior['published_outputs'].copy(),
                           published_outputs=prior['published_outputs'],
                           output_fingerprints=prior['output_fingerprints'],
                           validation=prior['validation'],warnings=prior['warnings'])
+            prior_source=prior.get('source',{})
+            if report['epoch_counts']['rawx'] is None:
+                report['epoch_counts']['rawx']=prior_source.get('rawx_epochs')
+            if report['epoch_counts']['rawx'] is not None:
+                report['source']['rawx_epochs']=report['epoch_counts']['rawx']
+            report['epoch_counts'].update(validated_obs=prior['validation'].get('obs',{}).get('epochs',0),
+                published_obs=prior['validation'].get('obs',{}).get('epochs',0) if 'obs' in prior['published_outputs'] else 0)
             if prior['status']==OBS_ONLY:
                 report['missing_outputs']=prior['missing_outputs']
                 report['requested_outputs']=prior['requested_outputs']
@@ -216,8 +264,13 @@ def convert(settings, source, report, dry_run, engine, cancel=None, *, invoke_ca
         fingerprint=snapshot(source,work/'input.ubx')
         check_cancel(cancel)
         report['source'].update(fingerprint)
+        report['epoch_counts']['rawx']=fingerprint['rawx_epochs']
         if fingerprint['opaque_bytes'] or fingerprint['tail_bytes'] or fingerprint['decode_errors']:
             raise ValueError('UBX contains opaque, incomplete or undecodable data')
+        if auto_reset_obs_without_nav:
+            report['reset_policy']=evaluate(settings,source,fingerprint,cancel)
+            if report['reset_policy']['applied']:
+                settings=replace(settings,allow_obs_without_nav=True)
         if not fingerprint['rawx_epochs'] and source.utc_day is None:
             if file_fingerprint(source.path)!=dict(bytes=fingerprint['bytes'],sha256=fingerprint['sha256']):
                 raise ValueError('Source changed during conversion')
@@ -252,6 +305,7 @@ def convert(settings, source, report, dry_run, engine, cancel=None, *, invoke_ca
                 raise ValueError('convbin output must be a regular file')
         if settings.obs:
             obs=checks['obs']=observations(work/'output.obs',settings.interval_s)
+            report['epoch_counts']['validated_obs']=obs['epochs']
             requested=set(settings.masks)
             emitted={code[0]+code[2:] for code in obs['signals']}
             # Some RINEX 3.02 builds label B1I as 1I in the output.
@@ -296,6 +350,18 @@ def convert(settings, source, report, dry_run, engine, cancel=None, *, invoke_ca
             except FileNotFoundError:
                 missing_nav=True
         if missing_nav:
+            if auto_reset_obs_without_nav:
+                if any(p.name not in {'input.ubx','output.obs'} and p.is_file() and p.stat().st_size
+                       for p in work.iterdir()):
+                    report['status']='INCOMPLETE_NAVIGATION'
+                    report['errors'].append('NAV missing with auxiliary converter files; navigation coverage uncertain')
+                    return
+                verify_obs(work/'output.obs',checks['obs'],fingerprint)
+                # Metadata/ranges may have changed while the converter ran.
+                proof=evaluate(settings,source,fingerprint,cancel)
+                if not proof['applied'] or stable_evidence(proof) != stable_evidence(report['reset_policy']):
+                    raise ValueError('Reset authority changed during conversion')
+                report['reset_policy']=proof
             report['status']=OBS_ONLY
             report['requested_outputs']=report['outputs'].copy()
             report['missing_outputs']=['nav']

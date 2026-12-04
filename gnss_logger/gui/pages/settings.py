@@ -94,6 +94,8 @@ class SettingsPage(QWidget):
         self.retention_policy.setReadOnly(True)
         self.auto_configured = QCheckBox(self.tr('Подготовить автоконвертацию'))
         self.auto_enabled = QCheckBox(self.tr('Автоконвертация включена по умолчанию'))
+        self.auto_reset_obs_without_nav = QCheckBox(self.tr(
+            'Auto: OBS без NAV только после reset (OBS_ONLY, неполный результат)'))
         for label, field in ((self.tr('Станция'), self.station), (self.tr('Скорость порта, бод'), self.baud),
                              (self.tr('Ожидаемая частота, Гц'), self.expected_hz),
                              (self.tr('Продолжительность, с'), duration),
@@ -101,6 +103,7 @@ class SettingsPage(QWidget):
             form.addRow(label, field)
         form.addRow(self.auto_configured)
         form.addRow(self.auto_enabled)
+        form.addRow(self.auto_reset_obs_without_nav)
         self.capture_current = QPushButton(self.tr('Взять текущие параметры записи'))
         self.capture_current.setToolTip(self.tr('Скопировать параметры страницы «Запись» в эту форму.'))
         self.capture_current.clicked.connect(lambda checked=False: self.capture_current_requested.emit())
@@ -196,7 +199,7 @@ class SettingsPage(QWidget):
         seconds = recording.get('seconds')
         self.seconds.setValue(60 if seconds is None else seconds)
         self.until_stop.setChecked(seconds is None)
-        for name in ('auto_configured', 'auto_enabled'):
+        for name in ('auto_configured', 'auto_enabled', 'auto_reset_obs_without_nav'):
             getattr(self, name).setChecked(recording.get(name, False))
         for name in ('recording_roots', 'conversion_roots', 'stage1_roots'):
             getattr(self, name).setPlainText('\n'.join(preferences.get('history', {}).get(name, [])))
@@ -218,7 +221,7 @@ class SettingsPage(QWidget):
             recording[name] = getattr(self, name).value()
         recording['seconds'] = None if self.until_stop.isChecked() else self.seconds.value()
         recording['retention_policy'] = 'keep_all'
-        for name in ('auto_configured', 'auto_enabled'):
+        for name in ('auto_configured', 'auto_enabled', 'auto_reset_obs_without_nav'):
             recording[name] = getattr(self, name).isChecked()
         history = result.setdefault('history', {})
         for name in ('recording_roots', 'conversion_roots', 'stage1_roots'):

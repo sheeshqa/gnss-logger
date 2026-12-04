@@ -120,7 +120,8 @@ class SettingsBridge(QObject):
             values['recording'].update({key: str(value) if isinstance(value, Path) else value
                                        for key, value in parameters.items()})
             values['recording'].update(baud=int(page.baud.currentText()),
-                auto_configured=page.auto_configured.isChecked(), auto_enabled=page.auto_enabled.isChecked())
+                auto_configured=page.auto_configured.isChecked(), auto_enabled=page.auto_enabled.isChecked(),
+                auto_reset_obs_without_nav=page.auto_reset_obs_without_nav.isChecked())
             values = validate_preferences(values, self.defaults)
             self._confine(values)
             self.window.settings.set_preferences(values)
@@ -229,6 +230,7 @@ class SettingsBridge(QObject):
             page.duration.setValue(values['seconds'])
         page.auto_configured.setChecked(values['auto_configured'])
         page.auto_enabled.setChecked(values['auto_enabled'])
+        page.auto_reset_obs_without_nav.setChecked(values['auto_reset_obs_without_nav'])
         page.baud.setCurrentText(str(values['baud']))
         self.window.coordinator.set_baud(values['baud'])
 

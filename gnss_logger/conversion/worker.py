@@ -8,6 +8,10 @@ from threading import Event, Lock, Thread
 from .service import ConversionRequest, execute
 from .selection import Source
 from .auto_ledger import AutoLedger
+from .epoch_accounting import from_report
+
+# Legacy patched executors can have the original three-argument signature.
+_SERVICE_EXECUTE = execute
 
 
 class AutoWorkerError(RuntimeError):
@@ -19,10 +23,15 @@ class AutoWorkerError(RuntimeError):
 
 
 class SegmentWorker:
-    def __init__(self, config=None, receiver_model=None, capacity=32, *, settings=None, execute_call=None):
+    def __init__(self, config=None, receiver_model=None, capacity=32, *, settings=None, execute_call=None,
+                 auto_reset_obs_without_nav: bool = False):
         from dataclasses import replace
-        self.settings = replace(settings) if settings is not None else None
-        self.request = ConversionRequest(config=config)
+        if type(auto_reset_obs_without_nav) is not bool:
+            raise ValueError('auto_reset_obs_without_nav must be boolean')
+        self._auto_reset_obs_without_nav = auto_reset_obs_without_nav
+        self.settings = replace(settings, allow_obs_without_nav=False) if settings is not None else None
+        self.request = ConversionRequest(config=config, **(
+            {'auto_reset_obs_without_nav': True} if auto_reset_obs_without_nav else {}))
         self.args = self.request
         self.receiver_model = receiver_model
         self._execute_call = execute_call
@@ -46,6 +55,10 @@ class SegmentWorker:
         self.last_error = None
         self.thread = Thread(target=self._run, name='gnss-convbin')
         self.thread.start()
+
+    @property
+    def auto_reset_obs_without_nav(self):
+        return self._auto_reset_obs_without_nav
 
     def configure_ledger(self, path, *, validator=None):
         """Opt in before the first submit; same path is idempotent.
@@ -169,6 +182,12 @@ class SegmentWorker:
                 last_report=self.last_report, last_error=self.last_error,
                 ledger_path=str(self._ledger.path) if self._ledger else None,
                 ledger_counts=self._ledger.counts() if self._ledger else None,
+                ledger_stats=self._ledger.stats() if self._ledger else None,
+                policy=dict(auto_reset_obs_without_nav=self.auto_reset_obs_without_nav,
+                            allow_obs_without_nav=False),
+                obs_only_incomplete=any((self._ledger.stats()['outcomes'] if self._ledger
+                    else self.counts).get(status, 0) for status in
+                    ('OBS_ONLY', 'OBS_ONLY_INCOMPLETE_NAVIGATION')),
                 background_error=str(self._ledger_error)[:2048] if self._ledger_error is not None else None))
 
     def _submit(self, artifact, recovery=False):
@@ -211,6 +230,7 @@ class SegmentWorker:
                 if self.closed.is_set():
                     return
                 continue
+            conversion_started = False
             try:
                 with self._lock:
                     self._current_cancel = Event()
@@ -223,12 +243,22 @@ class SegmentWorker:
                     self._verify(artifact)
                     with self._lock:
                         self._ledger.append(artifact, 'processing')
+                effective_settings = self.settings
+                if effective_settings is None and self._execute_call is None and execute is _SERVICE_EXECUTE:
+                    from dataclasses import replace
+                    from .config import load
+                    effective_settings = replace(load(self.request.config), allow_obs_without_nav=False)
+                conversion_started = True
                 report = (self._execute_call or execute)(self.request, sources=[source], cancel=self._current_cancel,
-                                 **({'settings': self.settings} if self.settings is not None else {}))
-                errors = report['errors'] + report['segments'][0]['errors'] if report['segments'] else report['errors']
+                                 **({'settings': effective_settings} if effective_settings is not None else {}))
+                accounting_errors = []
+                evidence = from_report(report, source=source, errors=accounting_errors)
+                errors = report.get('errors', []) + (report['segments'][0].get('errors', [])
+                    if report.get('segments') else []) + accounting_errors
+                conversion_started = False
                 with self._lock:
                     if self._ledger is not None:
-                        self._ledger.append(artifact, 'completed', report['status'])
+                        self._ledger.append(artifact, 'completed', report['status'], epoch_evidence=evidence)
                     self.counts[report['status']] += 1
                     self.last_report = report.get('report_path')
                     if errors:
@@ -236,8 +266,15 @@ class SegmentWorker:
             except Exception as error:
                 with self._lock:
                     if self._ledger is not None:
-                        self._ledger_error = error
-                        self.enabled.clear()
+                        if conversion_started:
+                            try:
+                                self._ledger.append(artifact, 'completed', 'FAILED')
+                            except Exception as ledger_error:
+                                self._ledger_error = ledger_error
+                                self.enabled.clear()
+                        else:
+                            self._ledger_error = error
+                            self.enabled.clear()
                     self.counts['FAILED'] += 1
                     self.last_error = str(error)[:2048]
             finally:
