@@ -305,7 +305,12 @@ class RecordController:
 
     def _details(self, ingress=None):
         ingress = ingress or self._ingress()
+        settings=getattr(self,'settings',None)
+        def storage_path(name):
+            path=getattr(settings,name,None)
+            return str(path.resolve()) if path is not None else None
         return dict(simulated=self.simulated,initial_port=getattr(getattr(self,'settings',None),'initial_port',None),python_executable=sys.executable,
+            storage_roots=dict(metadata=storage_path('output'),daily=storage_path('daily_root'),user=storage_path('user_root')),
             queue_capacity_bytes=self.queue.capacity,
             queue_peak_bytes=self.queue.peak,emergency_block_limit_bytes=READ_SIZE,
             sync_interval_s=self.sync_interval,identity_timeout_s=self.identity_timeout,

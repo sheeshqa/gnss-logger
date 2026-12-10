@@ -15,6 +15,7 @@ from .engine import boundaries, check_cancel, convert, probe, stage_report
 from .selection import select
 from .results import SUCCESS
 from .naming import output_stem, reserve_operation, owned_naming, operation_parent
+from .eligibility import Eligibility, UnsafeSources
 
 HANDLED = (OSError, ValueError, subprocess.SubprocessError, KeyError, ImportError, TypeError)
 
@@ -32,6 +33,8 @@ class ConversionRequest:
     human_names: bool = False
     runs_root: Optional[Path] = None
     auto_reset_obs_without_nav: bool = False
+    recording_roots: tuple = ()
+    protected_roots: tuple = ()
 
     def __post_init__(self):
         for name in ('config', 'output', 'input', 'runs_root'):
@@ -41,6 +44,10 @@ class ConversionRequest:
         for name in ('dry_run', 'allow_obs_without_nav', 'human_names', 'auto_reset_obs_without_nav'):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(name+' must be boolean')
+        for name in ('recording_roots','protected_roots'):
+            value=getattr(self,name)
+            if not isinstance(value,tuple) or any(not isinstance(p,Path) or not p.is_absolute() for p in value):
+                raise ValueError(name+' must be a tuple of absolute Paths')
 
     @classmethod
     def from_args(cls, args):
@@ -85,8 +92,21 @@ def execute(request, sources=None, settings=None, cancel=None, progress=None, *,
                             for key,value in asdict(settings).items()}
         report['settings']['output_root']=str(root)
         check_cancel(cancel)
+        if request.input is not None:
+            from ..recording.layout import _unaliased
+            _unaliased(request.input)
+        policy=Eligibility(settings,request.recording_roots,request.protected_roots)
+        def directory_members():
+            if request.input is None or not request.input.is_dir():
+                return None
+            return {str(p.absolute()) for p in request.input.iterdir()
+                    if p.suffix.lower()=='.ubx' or p.name.lower().endswith('.ubx.part')}
+        members=directory_members()
+        if members is not None and not any(Path(p).suffix.lower()=='.ubx' for p in members):
+            policy.admit((),request.input)
         sources=select(settings,request.input,request.run_id) if sources is None else sources
-        sources=tuple(replace(source,naming=owned_naming(source,settings.runs_root)) for source in sources)
+        sources,evidence=policy.admit(sources,request.input)
+        report['source_eligibility']=evidence
         human=human or any(source.naming is not None for source in sources)
         if human:
             root=reserve_operation(operation_parent(root.parent,sources,report['started_utc']),
@@ -107,6 +127,12 @@ def execute(request, sources=None, settings=None, cancel=None, progress=None, *,
         mixed=len({s.naming['session_directory'] if s.naming else None for s in sources})>1
         for index,(source,segment) in enumerate(zip(sources,report['segments'])):
             check_cancel(cancel)
+            current_members=directory_members()
+            if members!=current_members:
+                raise UnsafeSources([dict(path=p,reason='Directory membership changed since selection')
+                                     for p in sorted(set(members or ()) ^ set(current_members or ()))])
+            # A newly unsafe source aborts remaining work; prior committed outputs stay visible.
+            Eligibility(settings,request.recording_roots,request.protected_roots).admit((source,),request.input)
             try:
                 segment_root=root
                 if mixed or sum(output_stem(s).casefold()==output_stem(source).casefold() for s in sources)>1:
@@ -143,6 +169,18 @@ def execute(request, sources=None, settings=None, cancel=None, progress=None, *,
         elif statuses=={'CONFLICT'}:
             report['status']='CONFLICT'
     except HANDLED as error:
+        if isinstance(error,UnsafeSources):
+            report['unsafe_inputs']=error.rows
+            if not report['segments']:
+                report['segments']=[dict(source=dict(path=row['path']),status='FAILED',
+                    errors=[row['reason']],warnings=[],validation={},
+                    epoch_counts=dict(rawx=None,validated_obs=0,published_obs=0)) for row in error.rows]
+            else:
+                reasons={row['path']:row['reason'] for row in error.rows}
+                for segment in report['segments']:
+                    reason=reasons.get(segment['source']['path'])
+                    if reason is not None and segment['status']=='NOT_RUN':
+                        segment.update(status='FAILED',errors=[reason])
         report['errors'].append(str(error))
     except KeyboardInterrupt:
         report['status'],code='INTERRUPTED',130

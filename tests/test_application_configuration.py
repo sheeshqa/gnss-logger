@@ -22,7 +22,7 @@ class ConfigurationTests(TestCase):
 
     def test_auto_worker_uses_supplied_settings_without_reloading_toml(self):
         settings = replace(load(self.config), output_root=self.root/'custom-results',timeout_s=123)
-        artifact = dict(path=str(self.source),run_id='run',attempt_id='attempt',artifact_id='artifact',
+        artifact = dict(path=str(self.source),run_id='a'*32,attempt_id='b'*32,artifact_id='c'*32,
             bytes=len(self.original),sha256=hashlib.sha256(self.original).hexdigest(),utc_day=None)
         with patch('gnss_logger.conversion.engine.subprocess.Popen',self.popen_fixture):
             worker = SegmentWorker(settings=settings)

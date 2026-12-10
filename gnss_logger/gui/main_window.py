@@ -1,5 +1,6 @@
 """Four-page Windows shell. All widget mutation happens in Qt's GUI thread."""
 import json
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 from uuid import uuid4
@@ -272,14 +273,13 @@ class MainWindow(QMainWindow):
                 self.conversion_backend.scenario = self.conversion.scenario.currentData()
             active = self.coordinator._handle
             if active is not None:
-                if request.run_id == active.controller.run_id:
-                    raise ValueError(self.tr('Выбрана активная сессия; дождитесь её завершения'))
-                if request.input is not None:
-                    source = request.input.resolve()
-                    roots = [active.settings.output, active.settings.daily_root]
-                    if any(root is not None and (source.is_relative_to(root.resolve()) or root.resolve().is_relative_to(source))
-                           for root in roots):
-                        raise ValueError(self.tr('Источник пересекается с каталогом активной записи; выберите архив'))
+                # Disk/content work runs on the conversion worker, not the UI thread.
+                # These hints only add protection; they never grant source ownership.
+                request=replace(request,
+                    recording_roots=tuple(dict.fromkeys((*request.recording_roots,active.settings.output.resolve()))),
+                    protected_roots=tuple(dict.fromkeys((*request.protected_roots,*(root.resolve()
+                        for root in (active.settings.output,active.settings.daily_root,active.settings.user_root)
+                        if root is not None)))))
                 if self.coordinator.view()['auto_capable']:
                     self._error(self.tr('Внимание: ручная и Auto могут повторно конвертировать один источник; каталоги изолированы'))
             if self.conversion_coordinator.start(request, settings):

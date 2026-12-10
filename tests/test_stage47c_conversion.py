@@ -125,7 +125,15 @@ class ResetConversionTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.metadata.write_text(json.dumps({**original, **changes}))
                 result = self.convert(source)
-                self.assertEqual(result['status'], 'INCOMPLETE_NAVIGATION', result)
+                if 'connection_id' in changes:
+                    # Stage47e now rejects forged ownership before invoking a
+                    # converter, rather than merely refusing reset-OBS fallback.
+                    self.assertEqual(result['status'],'FAILED',result)
+                    self.assertTrue(result['unsafe_inputs'])
+                    self.assertFalse(result['converter'])
+                else:
+                    self.assertEqual(result['status'], 'INCOMPLETE_NAVIGATION', result)
+                self.assertFalse(result['segments'][0].get('published_outputs'))
         self.metadata.write_text(json.dumps(original))
 
     def test_cancel_and_commit_failure_publish_no_count(self):

@@ -14,6 +14,7 @@ import uuid
 from ..capture.framing import Framer
 from ..device.ubx import rawx, sfrbx
 from ..session import file_fingerprint
+from ..recording.layout import _unaliased
 from .config import COMBINED, GNSS, GROUPS, MASKS, SIGNALS
 from .rinex import observations, navigation
 from .results import OBS_ONLY, commit, existing, identity, legacy
@@ -125,6 +126,7 @@ def command(settings, source, options):
 
 
 def snapshot(source, target):
+    _unaliased(source.path)
     framer=Framer()
     digest=hashlib.sha256()
     signals=Counter()
@@ -135,6 +137,11 @@ def snapshot(source, target):
     opaque=0
     invalid=0
     with source.path.open('rb') as incoming, target.open('xb') as outgoing:
+        before=os.fstat(incoming.fileno())
+        if source.file_identity is not None and (before.st_dev,before.st_ino)!=source.file_identity:
+            raise ValueError('Source filesystem identity changed before snapshot')
+        if before.st_nlink!=1:
+            raise ValueError('Snapshot source must have a single filesystem link')
         while block:=incoming.read(16384):
             if outgoing.write(block)!=len(block):
                 raise OSError('Short write while creating immutable conversion snapshot')
@@ -162,6 +169,16 @@ def snapshot(source, target):
                         nav[sfrbx(frame[2])['gnss_id']]+=1
                     except ValueError:
                         invalid+=1
+        after=os.fstat(incoming.fileno())
+        _unaliased(source.path)
+        current=source.path.stat()
+        def stamp(value):
+            return (value.st_dev,value.st_ino,value.st_size,value.st_mtime_ns,value.st_nlink)
+        # Windows path-stat and handle-stat can expose different legacy ctime
+        # meanings; compare ctime only between observations of the same handle.
+        if (stamp(before)!=stamp(after) or before.st_ctime_ns!=after.st_ctime_ns
+                or stamp(after)!=stamp(current)):
+            raise ValueError('Source identity/content changed during snapshot')
     size=target.stat().st_size
     sha=digest.hexdigest()
     if not size or (source.size is not None and (size!=source.size or sha!=source.sha256)):
@@ -188,6 +205,11 @@ def stage_report(settings, source, root, options):
 def convert(settings, source, report, dry_run, engine, cancel=None, *, invoke_call=None,
             auto_reset_obs_without_nav=False):
     check_cancel(cancel)
+    _unaliased(source.path)
+    stat=source.path.stat()
+    if stat.st_nlink!=1 or (source.file_identity is not None
+            and (stat.st_dev,stat.st_ino)!=source.file_identity):
+        raise ValueError('Source filesystem identity changed before conversion')
     report.setdefault('epoch_counts',dict(rawx=None,validated_obs=0,published_obs=0))
     if auto_reset_obs_without_nav:
         settings=replace(settings,allow_obs_without_nav=False)

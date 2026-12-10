@@ -7,7 +7,7 @@ import re
 from ..recording.schema import validate_record
 from ..recording.contracts import utc
 from .naming import owned_naming
-from ..recording.layout import read_layout
+from ..recording.layout import read_layout, _unaliased
 from ..session import file_fingerprint
 
 
@@ -22,9 +22,11 @@ class Source:
     utc_day: str = None
     receiver_model: str = None
     naming: dict = None
+    file_identity: tuple = None  # Transient admission identity, never a completion receipt.
 
 
 def file_source(path, **metadata):
+    _unaliased(path)
     if path.suffix.lower()!='.ubx' or path.is_symlink():
         raise ValueError('Expected a completed regular .ubx file: '+str(path))
     path = path.resolve(strict=True)

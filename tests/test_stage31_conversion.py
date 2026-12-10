@@ -381,15 +381,21 @@ class ConversionTests(TestCase):
         self.subprocess_fixture=old
         self.assertIsNone(self.run_cli('--dry-run')['converter']['version'])
 
-    def test_explicit_directory_multiple_segments_and_partial_exclusion(self):
+    def test_explicit_directory_multiple_segments_and_partial_refusal(self):
         (self.root/'other.ubx').write_bytes(self.original)
         (self.root/'active.ubx.part').write_bytes(self.original)
+        report=self.run_cli('--input',str(self.root),explicit=False)
+        self.assertEqual(report['status'],'FAILED')
+        self.assertEqual(self.calls,[])
+        self.assertIn(str(self.root/'active.ubx.part'),[r['path'] for r in report['unsafe_inputs']])
+        self.assertFalse(list(self.output.rglob('*.obs')))
+        self.assertEqual(self.run_cli('--input',str(self.root/'active.ubx.part'),explicit=False)['status'],'FAILED')
+        (self.root/'active.ubx.part').rename(self.root/'excluded.fixture')
         report=self.run_cli('--input',str(self.root),explicit=False)
         self.assertEqual(len(report['segments']),2)
         self.assertFalse(any('.part' in path for path in report['selected_inputs']))
         self.assertEqual(len(report['boundaries']),1)
         self.assertEqual(len(list(self.output.rglob('*.obs'))),2)
-        self.assertEqual(self.run_cli('--input',str(self.root/'active.ubx.part'),explicit=False)['status'],'FAILED')
 
     def test_dry_run_prints_command_without_output_directory(self):
         report=self.run_cli('--dry-run')

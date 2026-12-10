@@ -83,8 +83,11 @@ class Stage47aBaselineTests(unittest.TestCase):
             result = probe_gui_guard(Path(root))
         if not result['available']:
             self.fail('Optional GUI guard baseline requires PySide6: '+result['reason'])
-        self.assertTrue(result['blocked'])
-        self.assertEqual(result['start_calls'], 0)
+        # Stage47e moves admission to the shared worker; the GUI must no longer
+        # blanket-block a proven closed neighbor. Actual admission is covered
+        # by Stage47e GUI/integration regressions, not this inert probe.
+        self.assertFalse(result['blocked'])
+        self.assertEqual(result['start_calls'], 1)
         self.assertEqual(result['artifact_state'], 'CLOSED_COMPLETE')
         self.assertTrue(result['fingerprint_verified'])
         self.assertNotEqual(result['archive_run_id'], result['active_run_id'])

@@ -257,7 +257,7 @@ def probe_gui_guard(root, *, source=None, shared_root=None):
         conversion=SimpleNamespace(conversion_settings=lambda: settings, conversion_request=lambda: request),
         conversion_backend=SimpleNamespace(is_mock=False),
         coordinator=SimpleNamespace(_handle=SimpleNamespace(controller=SimpleNamespace(run_id='a'*32),
-            settings=SimpleNamespace(output=directory/'runs', daily_root=Path(shared_root))),
+            settings=SimpleNamespace(output=directory/'runs', daily_root=Path(shared_root),user_root=None)),
             view=lambda: dict(auto_capable=False)),
         conversion_coordinator=SimpleNamespace(start=lambda *args: starts.append(True) or False),
         tr=lambda text: text, _error=errors.append)

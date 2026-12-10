@@ -118,6 +118,8 @@ class MockConversionBackend(ProductionConversionBackend):
         if scenario not in self.scenarios:
             raise ValueError('Unknown MOCK conversion scenario: ' + str(scenario))
         request = api.ConversionRequest.from_args(request)
+        for root in (*request.recording_roots,*request.protected_roots):
+            self._inside(root)
         if request.config is not None:
             self._inside(request.config)
         settings = self.load_settings(request.config) if settings is None else replace(settings)
