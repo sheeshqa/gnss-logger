@@ -100,7 +100,9 @@ class SessionLayout:
         for frame in frames:
             candidate = self.time.candidate
             decision = self.time.update(frame, monotonic_ns)
-            if decision['release_day'] is not None and candidate is not None:
+            # Confirmed RAWX names the session even when the held cross-midnight
+            # delivery range must conservatively remain undated.
+            if candidate is not None and self.time.state == 'VALID' and decision['release']:
                 self.freeze(candidate['utc'])
                 return
         if monotonic_ns - self.naming_started_ns >= 30_000_000_000:

@@ -55,6 +55,23 @@ class RecordingLayoutTests(unittest.TestCase):
         self.assertEqual(value['artifacts'][0]['stem'], 'GNSS_ZED-F9P_20261027_000000_primary_p001')
         self.assertFalse(list((root/'user'/'.staging').rglob('*.ubx*')))
 
+    def test_confirmed_midnight_candidate_names_session_despite_undated_bridge(self):
+        first = START - timedelta(seconds=1)
+        for daily in (False, True):
+            with self.subTest(daily=daily):
+                steps = [(0, identity()), (1, synthetic_epoch(first)),
+                         (7, synthetic_nav()), (8, synthetic_epoch(START)),
+                         (9, synthetic_epoch(START + timedelta(seconds=1)))]
+                _, controller, report, manifest = self.record(steps, daily=daily)
+                value = read_layout(controller.directory/'layout.json')
+                self.assertEqual(value['reference_utc'], first.isoformat(), report)
+                self.assertEqual(value['base'], 'GNSS_ZED-F9P_20261026_235959')
+                self.assertEqual(value['time_confidence'], 'two_consistent_rawx')
+                self.assertEqual(manifest['exit_code'], 0, report)
+                if daily:
+                    segments = [a for a in value['artifacts'] if a['role'] != 'PRIMARY']
+                    self.assertTrue(any(a['role'] == 'UNDATED' for a in segments))
+
     def test_projection_descriptor_precedes_callback_and_replays_prefix(self):
         callbacks = []
         def capture(record):

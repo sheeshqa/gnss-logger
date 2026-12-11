@@ -240,7 +240,8 @@ class Projection:
                     receipt = self.receipt_reader.at(start + len(original))
                     candidate = self.naming_time.candidate
                     decision = self.naming_time.update(frame, receipt['monotonic_ns'])
-                    if decision['release_day'] is not None and candidate is not None:
+                    # Session UTC is independent of the held range's routing day.
+                    if candidate is not None and self.naming_time.state == 'VALID' and decision['release']:
                         self.layout.freeze(candidate['utc'])
                         # ReceiptCursor is forward-only. Replay gets a fresh cursor.
                         self.receipt_reader.close()
