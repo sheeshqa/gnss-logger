@@ -35,13 +35,16 @@ class ConversionRequest:
     auto_reset_obs_without_nav: bool = False
     recording_roots: tuple = ()
     protected_roots: tuple = ()
+    auto_recovery_directory: Optional[Path] = None
+    auto_recovery_require_ticket: bool = False
 
     def __post_init__(self):
-        for name in ('config', 'output', 'input', 'runs_root'):
+        for name in ('config', 'output', 'input', 'runs_root', 'auto_recovery_directory'):
             value = getattr(self, name)
             if value is not None and not isinstance(value, Path):
                 raise ValueError(name+' must be a Path or None')
-        for name in ('dry_run', 'allow_obs_without_nav', 'human_names', 'auto_reset_obs_without_nav'):
+        for name in ('dry_run', 'allow_obs_without_nav', 'human_names', 'auto_reset_obs_without_nav',
+                     'auto_recovery_require_ticket'):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(name+' must be boolean')
         for name in ('recording_roots','protected_roots'):
@@ -73,6 +76,9 @@ def execute(request, sources=None, settings=None, cancel=None, progress=None, *,
     code=1
     human=request.human_names
     reserved=False
+    recovery_guard=request.auto_recovery_directory is not None and not request.dry_run
+    ticket_context=None
+    recovery_new=False
     try:
         settings=load(request.config) if settings is None else replace(settings)
         if request.runs_root is not None:
@@ -107,6 +113,12 @@ def execute(request, sources=None, settings=None, cancel=None, progress=None, *,
         sources=select(settings,request.input,request.run_id) if sources is None else sources
         sources,evidence=policy.admit(sources,request.input)
         report['source_eligibility']=evidence
+        ticket_context=None
+        if recovery_guard:
+            from .auto_execution import prepare, restore, persist, pinned_invocation
+            ticket_context, ticket=prepare(request,settings,sources)
+            if ticket is not None:
+                return restore(ticket_context,ticket,request,settings,sources,report,cancel)
         human=human or any(source.naming is not None for source in sources)
         if human:
             root=reserve_operation(operation_parent(root.parent,sources,report['started_utc']),
@@ -119,6 +131,10 @@ def execute(request, sources=None, settings=None, cancel=None, progress=None, *,
                                  status='NOT_RUN',validation={},warnings=[],errors=[],
                                  epoch_counts=dict(rawx=None,validated_obs=0,published_obs=0))
                             for source in sources]
+        if ticket_context is not None:
+            persist(ticket_context,operation,root,report['started_utc'],human)
+            recovery_new=True
+            invoke_call=pinned_invocation(ticket_context,settings,invoke_call)
         if request.dry_run:
             probe(settings,report['converter'], **({'cancel':cancel} if cancel is not None else {}),
                   **({'invoke_call':invoke_call} if invoke_call is not None else {}))
@@ -169,6 +185,9 @@ def execute(request, sources=None, settings=None, cancel=None, progress=None, *,
         elif statuses=={'CONFLICT'}:
             report['status']='CONFLICT'
     except HANDLED as error:
+        if recovery_guard and not recovery_new:
+            report['auto_recovery']={'blocked':True}
+            report['status']='FAILED'
         if isinstance(error,UnsafeSources):
             report['unsafe_inputs']=error.rows
             if not report['segments']:
@@ -187,6 +206,8 @@ def execute(request, sources=None, settings=None, cancel=None, progress=None, *,
     report.update(ended_utc=utc_now(),exit_code=code,
                   summary=dict(Counter(segment['status'] for segment in report['segments'])))
     if not request.dry_run:
+        if recovery_guard and not recovery_new:
+            return report
         try:
             if human and not reserved:
                 root=reserve_operation(root.parent/'failed_operations',operation,report['started_utc'],

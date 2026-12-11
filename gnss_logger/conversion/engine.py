@@ -1,5 +1,6 @@
 """Run an external convbin on an isolated snapshot and publish validated files."""
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime
 import hashlib
@@ -126,6 +127,7 @@ def command(settings, source, options):
 
 
 def snapshot(source, target):
+    """Fingerprint/decode source; target=None performs a read-only recovery scan."""
     _unaliased(source.path)
     framer=Framer()
     digest=hashlib.sha256()
@@ -136,15 +138,18 @@ def snapshot(source, target):
     epoch_digest=hashlib.sha256()
     opaque=0
     invalid=0
-    with source.path.open('rb') as incoming, target.open('xb') as outgoing:
+    scanned_bytes=0
+    with source.path.open('rb') as incoming, \
+            (target.open('xb') if target is not None else nullcontext(None)) as outgoing:
         before=os.fstat(incoming.fileno())
         if source.file_identity is not None and (before.st_dev,before.st_ino)!=source.file_identity:
             raise ValueError('Source filesystem identity changed before snapshot')
         if before.st_nlink!=1:
             raise ValueError('Snapshot source must have a single filesystem link')
         while block:=incoming.read(16384):
-            if outgoing.write(block)!=len(block):
+            if outgoing is not None and outgoing.write(block)!=len(block):
                 raise OSError('Short write while creating immutable conversion snapshot')
+            scanned_bytes+=len(block)
             digest.update(block)
             for _, original, frame in framer.feed(block):
                 if frame is None:
@@ -179,7 +184,7 @@ def snapshot(source, target):
         if (stamp(before)!=stamp(after) or before.st_ctime_ns!=after.st_ctime_ns
                 or stamp(after)!=stamp(current)):
             raise ValueError('Source identity/content changed during snapshot')
-    size=target.stat().st_size
+    size=target.stat().st_size if target is not None else scanned_bytes
     sha=digest.hexdigest()
     if not size or (source.size is not None and (size!=source.size or sha!=source.sha256)):
         raise ValueError('Source differs from completed artifact fingerprint')

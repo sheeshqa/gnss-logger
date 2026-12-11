@@ -75,6 +75,10 @@ class SegmentWorker:
                 raise ValueError('Configure ledger before admission')
             ledger = AutoLedger(path)
             self._ledger = ledger
+            from dataclasses import replace
+            self.request = replace(self.request, auto_recovery_directory=ledger.directory,
+                                   runs_root=ledger.directory.parent.parent.parent)
+            self.args = self.request
             self._validator = validator
 
     def _verify(self, artifact, *, check_content=True):
@@ -232,6 +236,7 @@ class SegmentWorker:
                 continue
             conversion_started = False
             try:
+                execution_request = self.request
                 with self._lock:
                     self._current_cancel = Event()
                     if self._ledger is not None:
@@ -242,6 +247,15 @@ class SegmentWorker:
                     # Hash and parent validation never hold the admission/UI lock.
                     self._verify(artifact)
                     with self._lock:
+                        history_end = self._ledger.path.stat().st_size
+                    # Admission can append while this committed prefix is scanned.
+                    # Never hold the UI/admission lock during an unbounded disk scan.
+                    prior_processing = any(row['artifact']['artifact_id'] == source.artifact_id
+                        and row['state'] == 'processing' for row in self._ledger.events(history_end))
+                    with self._lock:
+                        from dataclasses import replace
+                        execution_request = replace(self.request,
+                            auto_recovery_require_ticket=prior_processing)
                         self._ledger.append(artifact, 'processing')
                 effective_settings = self.settings
                 if effective_settings is None and self._execute_call is None and execute is _SERVICE_EXECUTE:
@@ -249,8 +263,11 @@ class SegmentWorker:
                     from .config import load
                     effective_settings = replace(load(self.request.config), allow_obs_without_nav=False)
                 conversion_started = True
-                report = (self._execute_call or execute)(self.request, sources=[source], cancel=self._current_cancel,
+                report = (self._execute_call or execute)(execution_request, sources=[source], cancel=self._current_cancel,
                                  **({'settings': effective_settings} if effective_settings is not None else {}))
+                if report.get('auto_recovery', {}).get('blocked'):
+                    conversion_started = False
+                    raise ValueError('Auto recovery blocked: '+'; '.join(report.get('errors', [])))
                 accounting_errors = []
                 evidence = from_report(report, source=source, errors=accounting_errors)
                 errors = report.get('errors', []) + (report['segments'][0].get('errors', [])
