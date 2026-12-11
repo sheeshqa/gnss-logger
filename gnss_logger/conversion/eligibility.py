@@ -9,7 +9,7 @@ from pathlib import Path
 import json
 
 from ..recording.contracts import identifier
-from ..recording.layout import _unaliased, read_layout
+from ..recording.layout import _unaliased, read_json, read_layout
 from ..recording.schema import validate_record
 from ..session import file_fingerprint
 from .selection import Source
@@ -24,7 +24,7 @@ class UnsafeSources(ValueError):
 
 
 def _read(path):
-    return validate_record(json.loads(_unaliased(path).read_text(encoding='utf-8-sig')))
+    return validate_record(read_json(_unaliased(path)))
 
 
 class Eligibility:

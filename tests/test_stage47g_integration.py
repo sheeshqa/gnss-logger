@@ -41,6 +41,22 @@ class LayoutIntegrationTests(unittest.TestCase):
                     self.assertEqual(result['settings']['runs_root'], str(root / 'custom_metadata'))
                     self.assertEqual(profile.runs_root, root / 'runs')
 
+    def test_live_auto_retries_transient_windows_manifest_access_denial(self):
+        original = Path.read_text
+        injected = []
+
+        def transient(path, *args, **kwargs):
+            if (path.name == 'manifest.json' and 'attempts' in path.parts and not injected):
+                injected.append(path)
+                error = PermissionError('synthetic Windows sharing violation')
+                error.winerror = 5
+                raise error
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', transient):
+            self._record_auto_history_and_repeat()
+        self.assertEqual(len(injected), 1)
+
     def _record_auto_history_and_repeat(self, custom_metadata=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

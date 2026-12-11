@@ -1,13 +1,12 @@
 """Presentation names and durable, exclusive conversion namespace claims."""
 from datetime import datetime, timezone
-import json
 import os
 from pathlib import Path
 import re
 
 from ..session import write_new_json
 from ..recording.schema import validate_record
-from ..recording.layout import read_layout
+from ..recording.layout import read_json, read_layout
 from ..recording.contracts import utc
 from ..capture.names import station_component
 
@@ -63,7 +62,7 @@ def owned_naming(source, runs_root):
         raise ValueError('Layout descriptor ownership mismatch')
     terminal = (directory/'manifest.json').exists()
     manifest_path = directory/('manifest.json' if terminal else 'manifest.start.json')
-    manifest = validate_record(json.loads(manifest_path.read_text(encoding='utf-8-sig')))
+    manifest = validate_record(read_json(manifest_path))
     if (manifest['run_id'] != source.run_id or manifest['attempt_id'] != source.attempt_id):
         raise ValueError('Manifest ownership mismatch')
     authoritative = next((a for a in manifest['artifacts'] if a['artifact_id'] == source.artifact_id), None)
@@ -74,7 +73,7 @@ def owned_naming(source, runs_root):
         metadata = artifacts/(source.artifact_id+'.json')
         if metadata.is_symlink():
             raise ValueError('Artifact metadata must not be a symlink')
-        authoritative = validate_record(json.loads(metadata.read_text(encoding='utf-8-sig')))
+        authoritative = validate_record(read_json(metadata))
         if (authoritative['run_id'] != source.run_id or authoritative['attempt_id'] != source.attempt_id
                 or (terminal and not any(a['kind'] == 'PRIMARY' and a['artifact_id'] == authoritative['journal_id']
                            and a['connection_id'] == authoritative['connection_id'] for a in manifest['artifacts']))):

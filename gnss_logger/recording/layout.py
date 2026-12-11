@@ -37,8 +37,22 @@ def _mkdir(path, **options):
 
 def read_layout(path):
     """Cooperate with descriptor replacement on Windows (also for session.json)."""
+    return read_json(path)
+
+
+def read_json(path):
+    """Read small authority metadata across atomic Windows publication windows."""
     with _descriptor_lock:
-        return json.loads(Path(path).read_text(encoding='utf-8'))
+        path = Path(path)
+        for attempt in range(11):
+            try:
+                text = path.read_text(encoding='utf-8-sig')
+                break
+            except OSError as error:
+                if getattr(error, 'winerror', None) not in (5, 32, 33) or attempt == 10:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+        return json.loads(text)
 
 
 def _replace_json(path, value):

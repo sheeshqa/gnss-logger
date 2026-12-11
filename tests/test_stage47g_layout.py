@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from gnss_logger.recording.layout import SessionLayout, read_layout, _replace_json
+from gnss_logger.recording.layout import SessionLayout, read_json, read_layout, _replace_json
 from gnss_logger.session import file_fingerprint, write_new_json
 
 
@@ -36,6 +36,52 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(self.layout.session_directory.parent, self.root/'user'/'GNSS'/'ZED-X20P'/'2026'/'12')
         self.assertEqual(read_layout(self.directory/'layout.json')['reference_utc'], '2026-12-01T08:01:46.987654+00:00')
         self.assertEqual(read_layout(self.directory/'layout.json'), read_layout(self.layout.session_directory/'session.json'))
+
+    def test_authority_json_retries_only_known_windows_sharing_codes(self):
+        target = self.root/'authority.json'
+        target.write_text('{"owned": true}', encoding='utf-8')
+        original = Path.read_text
+        calls = []
+
+        def transient(path, *args, **kwargs):
+            if path == target and not calls:
+                calls.append(path)
+                error = PermissionError('sharing violation')
+                error.winerror = 32
+                raise error
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', transient):
+            self.assertEqual(read_json(target), {'owned': True})
+        self.assertEqual(len(calls), 1)
+
+        denied = []
+
+        def permanent(path, *args, **kwargs):
+            if path == target:
+                denied.append(path)
+                raise PermissionError('not a Windows sharing code')
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', permanent):
+            with self.assertRaises(PermissionError):
+                read_json(target)
+        self.assertEqual(len(denied), 1)
+
+        attempts = []
+
+        def persistently_locked(path, *args, **kwargs):
+            if path == target:
+                attempts.append(path)
+                error = PermissionError('persistent Windows sharing violation')
+                error.winerror = 32
+                raise error
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', persistently_locked):
+            with self.assertRaises(PermissionError):
+                read_json(target)
+        self.assertEqual(len(attempts), 11)
 
     def test_unknown_has_no_invented_epoch(self):
         self.layout.freeze()
