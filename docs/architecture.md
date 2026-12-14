@@ -1,4 +1,49 @@
-# Архитектура 0.2.0
+# GNSS Logger architecture
+
+[Documentation](index.md)
+
+## Current architecture — 0.5.0.dev3
+
+The application separates receiver I/O, acquisition/projection, conversion, application services and GUI presentation. The source CLI does not require Qt. There is no implemented Drive service or integrated TEC/ROTI computation.
+
+| Layer | Current implementation | Responsibility |
+| --- | --- | --- |
+| Entry points | [CLI](../gnss_logger/cli.py), [GUI app](../gnss_logger/gui/app.py) | Argument parsing, command routing, optional Qt startup |
+| Device access | [device](../gnss_logger/device/) | Identity, bounded read-only requests, port ownership and transport |
+| Recording | [recording](../gnss_logger/recording/) | Primary journal, byte accounting, time policy/cadence, daily projection and versioned metadata |
+| Application | [recording service](../gnss_logger/application/recording.py), [history](../gnss_logger/application/history.py), [Auto resume](../gnss_logger/application/auto_resume.py) | Backend orchestration and structured results shared with GUI |
+| Conversion | [conversion](../gnss_logger/conversion/) | Source eligibility, external process execution, validation, publication, receipts and durable Auto work |
+| GUI | [gui](../gnss_logger/gui/) | Recording/Conversion/History/Settings, coordinators, workers, preferences and separate TOML editing |
+
+Acquisition has one receiver read path. GNSS measurement time determines continuity; delivery lag is diagnosed separately. The primary byte stream remains the provenance reference for projected ranges. Real reset/uncertain-time boundaries are not concealed by a display name.
+
+```text
+Receiver -> primary journal -> optional closed UBX projection
+                                  |
+                       eligibility + snapshot/provenance checks
+                                  |
+                       external convbin -> validation -> OBS/NAV + receipt
+```
+
+## Archive and identity
+
+The [layout implementation](../gnss_logger/recording/layout.py) keeps UUID run/attempt/artifact identity in internal metadata and provides a separate user namespace. Confirmed station/model/session-UTC form the base name; segment indices belong to the run. Exclusive claims prevent name reuse after deletion; sessions and repeated conversion operations have separate collision handling.
+
+With a separate output root, an owned session's RINEX directory mirrors its relative station/model/year/month/session path. When user-root equals output-root, RINEX is placed under the session's `rinex` directory. External and mixed conversion inputs use neutral `external`/`batches` namespaces; unknown acquisition metadata are not fabricated. Legacy UUID archives are not migrated.
+
+Primary and projected UBX are different physical artifacts, even when they cover the same observations. The default retention policy remains `keep_all`; naming does not introduce another decorative copy. No collector, primary deletion or automatic Drive-based eviction is implemented. Primary-only recording is possible without projection but excludes current live Auto. See [the storage study](stage4_7h_report.md).
+
+Manifest authority and matching ownership/path/hash/byte/range evidence govern eligibility; filenames and sidecars alone do not. User `session.json` and internal `layout.json` describe location, not independent proof of a successful terminal recording. History presents saved facts rather than re-hashing the entire archive on every view.
+
+## Failures and supported recovery
+
+Closed artifacts can be converted while recording continues; mutable/unsafe sources remain blocked. Auto has bounded admission and durable deferred state. Off, Cancel current and explicit resume are distinct operations. A verified execution ticket plus committed receipt/output evidence can recover finalization without duplicate publication; missing or ambiguous evidence remains fail-closed. This is not a general receiver reconnect or a working public `recover` CLI.
+
+Primary publication can use verified same-volume moves rather than cosmetic copies; crash recovery is bounded by the recorded intent/ownership/fingerprint and does not silently repair all manifest mappings. [Naming acceptance](stage4_7g_acceptance_report.md), [fault/recovery acceptance](stage4_7f_report.md) and [candidate qualification](stage4_7i_report.md) define the tested boundaries.
+
+## Historical architecture snapshot — 0.2.0
+
+The Russian text below is retained as historical design context only. Statements about a future GUI/converter and old source paths describe 0.2.0, not the current application. They are not roadmap commitments or current installation instructions.
 
 Физическое устройство не требуется для работы Replay/Mock, общего декодера и writer.
 
