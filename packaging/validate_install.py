@@ -16,6 +16,8 @@ def main():
     parser.add_argument('root', type=Path)
     parser.add_argument('--iscc', required=True, type=Path)
     parser.add_argument('--payload', required=True, type=Path)
+    parser.add_argument('--base-version', default='0.5.0.45')
+    parser.add_argument('--upgrade-version', default='0.5.0.46')
     args = parser.parse_args()
     root = args.root.resolve()
     root.mkdir(parents=True, exist_ok=False)
@@ -37,7 +39,8 @@ def main():
             except FileNotFoundError:
                 pass
     # Compile identical files/settings with a unique identity; never touch production registration.
-    for version, filename in (('0.5.0.45', 'isolated-test-setup'), ('0.5.0.46', 'isolated-test-upgrade')):
+    for version, filename in ((args.base_version, 'isolated-test-setup'),
+                              (args.upgrade_version, 'isolated-test-upgrade')):
         with (root/(filename+'-compile.log')).open('w', encoding='utf-8') as log:
             subprocess.run([str(args.iscc.resolve()), f'/DPayload={args.payload.resolve()}',
                             f'/DBuildOutput={root}', f'/DAppIdentity={identity}', f'/DAppGroup={identity}', f'/DBuildVersion={version}',
@@ -87,14 +90,14 @@ def main():
             kernel.CloseHandle(handle)
     assert setup('install') == 0
     results['installed_version'] = installed_version()
-    assert results['installed_version'] == '0.5.0.45'
+    assert results['installed_version'] == args.base_version
     assert sorted(p.name for p in group.glob('*.lnk')) == ['GNSS Logger CLI help.lnk', 'GNSS Logger.lnk']
     preserved('install')
     unknown = app/'user-owned-sentinel.txt'
     unknown.write_bytes(b'PRESERVE UNKNOWN APP FILE')
     assert setup('update') == 0
     results['upgraded_version'] = installed_version()
-    assert results['upgraded_version'] == '0.5.0.46'
+    assert results['upgraded_version'] == args.upgrade_version
     preserved('update')
     assert unknown.read_bytes() == b'PRESERVE UNKNOWN APP FILE'
     result = subprocess.run([str(app/'gnss-logger.exe'), '--help'], env=dict(env, PATH=os.environ['SystemRoot']+'\\System32'), capture_output=True, timeout=30)

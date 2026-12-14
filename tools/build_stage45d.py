@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import struct
 import sys
+import tomllib
 import zipfile
 
 REPO = Path(__file__).resolve().parents[1]
@@ -53,7 +54,8 @@ def sources():
              for p in sorted((REPO/folder).rglob('*'))
              if p.is_file() and '__pycache__' not in p.parts]
     paths.extend(REPO/name for name in ('pyproject.toml', 'tools/build_stage45d.py',
-                 'tools/launch_gui_stage4_2.py', 'config/conversion.template.toml', 'docs/user_guide_ru.md'))
+                 'tools/launch_gui_stage4_2.py', 'config/conversion.template.toml', 'docs/user_guide_ru.md',
+                 'docs/stage4_7_release_notes.md'))
     return {p.relative_to(REPO).as_posix(): sha(p) for p in paths}
 
 def is_freeze_input(name):
@@ -181,7 +183,10 @@ def main():
     shutil.copyfile(REPO/'config/conversion.template.toml', templates/'conversion.template.toml')
     (payload/'docs').mkdir()
     shutil.copyfile(REPO/'docs/user_guide_ru.md', payload/'docs/user_guide_ru.md')
+    shutil.copyfile(REPO/'docs/stage4_7_release_notes.md', payload/'docs/stage4_7_release_notes.md')
     manifest = {'private_evaluation_only': True, 'release_blocked': ['project license', 'dependency compliance', 'clean-machine acceptance'],
+                'package_version': args.version,
+                'application_version': tomllib.loads((REPO/'pyproject.toml').read_text(encoding='utf-8'))['project']['version'],
                 'convbin_included': False, 'python': platform.python_version(), 'architecture': platform.machine(),
                 'components': components, 'source_sha256': before,
                 'freeze': reuse,

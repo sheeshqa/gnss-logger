@@ -19,9 +19,9 @@ before execution. No admin or global installation is needed.
 After GUI sources are stable, reserve a fresh output outside the checkout:
 
 ```powershell
-& $buildPython tools/build_stage45d.py --output $freshOutput --iscc $localISCC
+& $buildPython tools/build_stage45d.py --output $freshOutput --iscc $localISCC --version 0.5.0.47
 & $buildPython -m unittest discover -s packaging -p test_build.py -v
-& $buildPython packaging/validate_install.py $setupExe $freshValidationRoot --iscc $localISCC --payload $builtPayload
+& $buildPython packaging/validate_install.py $setupExe $freshValidationRoot --iscc $localISCC --payload $builtPayload --base-version 0.5.0.47 --upgrade-version 0.5.0.48
 ```
 
 For an installer/tooling-only correction after a completed full freeze, use
@@ -37,6 +37,14 @@ refuses active applications without a blocking dialog. Interactive installs stil
 explain the refusal. Tests define both a fresh AppId and a fresh compile-time
 DefaultGroupName: `/GROUP` is ignored when the program-group page is disabled.
 Existing production shortcuts are inventoried and compared throughout validation.
+
+Stage 4.7 candidate: application/Python metadata 0.5.0.dev3, Windows private
+package 0.5.0.47. The build manifest records both versions and the payload includes
+Stage 4.7 release notes. The lifecycle validator's base/upgrade versions are
+explicitly configurable; 0.5.0.47 then 0.5.0.48 exercise installer metadata update
+with the same current payload under a random test AppId. They do not claim a
+second application release or modify the real installation. The older validator
+defaults remain 0.5.0.45/0.5.0.46 for compatibility with prior evidence.
 
 The [spec](gnss.spec) builds a windowed GUI and console CLI in one shared onedir.
 Both launchers hold named Windows mutexes; [Inno](installer.iss) refuses updates and

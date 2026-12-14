@@ -146,16 +146,29 @@ def _safe_stem(stem):
     return stem
 
 
+def _namespace_comparison(path):
+    # Windows realpath may retain the extended prefix when another process
+    # creates a missing component mid-resolution. Normalize equivalent drive/
+    # UNC spellings only; never strip arbitrary device namespace prefixes.
+    value = str(path)
+    if os.name == 'nt':
+        if value[:8].upper() == '\\\\?\\UNC\\':
+            value = '\\\\'+value[8:]
+        elif value.startswith('\\\\?\\') and re.match(r'[A-Za-z]:[\\/]', value[4:]):
+            value = value[4:]
+    return Path(value)
+
+
 def _namespace_guard(parent, trusted_root):
-    root = Path(trusted_root).resolve()
-    parent = Path(parent).absolute()
+    root = _namespace_comparison(Path(trusted_root).resolve())
+    parent = _namespace_comparison(Path(parent).absolute())
     if not parent.is_relative_to(root):
         raise ValueError('Operation namespace escapes output root')
     current = root
     for component in parent.relative_to(root).parts:
         current = current/component
         if (current.is_symlink() or getattr(current, 'is_junction', lambda: False)()
-                or not current.resolve().is_relative_to(root)):
+                or not _namespace_comparison(current.resolve()).is_relative_to(root)):
             raise ValueError('Operation namespace contains an alias or escapes output root')
 
 
